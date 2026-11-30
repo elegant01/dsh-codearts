@@ -114,6 +114,7 @@ const REQUEST_BODY_LIMIT = 64 * 1024 * 1024
 const KIND_STATUS: Readonly<Record<UpstreamErrorKind, number>> = {
   hard_credit: 402,
   soft_rate: 429,
+  gate_rate: 429,
   session_dead: 401,
   iam_stale: 401,
   not_found: 502,
@@ -265,6 +266,11 @@ const SERVER_COOLDOWN_MS = 30_000
  * 连续 5xx 按倍数递增、封顶到 SERVER_COOLDOWN_MS，避免持续故障被短冷却连打。
  */
 const SERVER_5XX_COOLDOWN_MS = 4_000
+/**
+ * API 网关限流（APIG.0308）的冷却：官方窗口是 1 分钟，必须长于它才能让下次请求
+ * 落在窗口外。65 秒留出边界抖动余量（issue #22 后续，纯本地退避）。
+ */
+const GATEWAY_COOLDOWN_MS = 65_000
 /** 零散错误累计到阈值后冷却该账号。 */
 const ERROR_COOLDOWN_MS = 60_000
 /**
@@ -839,6 +845,11 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
             const cooldownMs = Math.min(SERVER_COOLDOWN_MS, SERVER_5XX_COOLDOWN_MS * 2 ** Math.min(streak - 1, 10))
             pool.cooldown(id, cooldownMs, result.message)
             debug?.(`server 5xx cooldown account=${id} streak=${streak} ms=${cooldownMs}`)
+            break
+          }
+          if (result.kind === 'gate_rate') {
+            // 网关 1 分钟窗口：冷却必须盖过窗口，否则解冻即再撞（issue #22 后续）。
+            pool.cooldown(id, GATEWAY_COOLDOWN_MS, result.message)
             break
           }
           if (result.kind === 'soft_rate') {

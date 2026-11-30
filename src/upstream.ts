@@ -58,7 +58,7 @@ const EP_QUEUE_STATUS = '/api/v1/queue/status'
  */
 const EP_CURRENT_USER = '/snap-manager/v1/current/user'
 
-export type UpstreamErrorKind = 'hard_credit' | 'soft_rate' | 'session_dead' | 'iam_stale' | 'not_found' | 'server' | 'client'
+export type UpstreamErrorKind = 'hard_credit' | 'soft_rate' | 'gate_rate' | 'session_dead' | 'iam_stale' | 'not_found' | 'server' | 'client'
 
 export interface ChatResultOk {
   ok: true
@@ -845,7 +845,26 @@ export function upstreamErrorMessage(message: string, status = 0): string {
   if (message.toLowerCase().includes('model is not registered')) {
     return '上游没有注册这个模型，它可能已经下线；请刷新模型列表后重选。'
   }
+  if (isGatewayThrottle(message)) {
+    return '上游 API 网关触发了限流（约 1 分钟窗口，通常与共享配额有关），不是你的账号或插件问题。本地已冷却约 1 分钟，稍后重试即可。'
+  }
   return `codearts 上游错误 (http ${status}): ${message.slice(0, 400)}`
+}
+
+/**
+ * API 网关层的限流（与后端软限流是两回事）。
+ *
+ * 2026-11-27 观测（issue #22 后续）：429 + `{"error_msg":"The throttling threshold
+ * has been reached: policy user over ratelimit,limit:100,time:1 minute",
+ * "error_code":"APIG.0308",...}`。窗口是 1 分钟，比后端软限流（约 30 秒）长，
+ * 用后者的冷却去等会在窗口里「解冻即再撞」。这层限流纯客户端无法核实配额归属，
+ * 只在本地按 1 分钟窗口退避，不涉及任何上游操作。
+ */
+export const GATEWAY_THROTTLE_CODE = 'APIG.0308'
+const GATEWAY_THROTTLE_TEXT = /policy\s+\w+\s+over\s+ratelimit/i
+
+export function isGatewayThrottle(text: string): boolean {
+  return text.includes(GATEWAY_THROTTLE_CODE) || GATEWAY_THROTTLE_TEXT.test(text)
 }
 
 /**
@@ -966,6 +985,8 @@ function classify(status: number, message: string): UpstreamErrorKind {
   if (isCreditExhausted(message)) return 'hard_credit'
   if (status === 401 || status === 403) return 'session_dead'
   if (status === 402) return 'hard_credit'
+  // 网关 429 的窗口是 1 分钟，比后端软限流长，冷却必须分开（issue #22 后续）。
+  if (isGatewayThrottle(message)) return 'gate_rate'
   if (status === 429) return 'soft_rate'
   if (status === 404) return 'not_found'
   if (status >= 500) return 'server'

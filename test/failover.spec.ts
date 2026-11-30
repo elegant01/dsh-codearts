@@ -45,6 +45,9 @@ const CREDIT_BODY = JSON.stringify({
 })
 const CREDIT_FRAME = 'data: {"text":"[DONE]","error_code":"TM.00001050","error_msg":"您的积分已耗尽"}\n\n'
 
+/** API 网关限流（APIG.0308）：429 + 1 分钟窗口（issue #22 后续）。 */
+const GATE_BODY = '{"error_msg":"The throttling threshold has been reached: policy user over ratelimit,limit:100,time:1 minute","error_code":"APIG.0308","request_id":"test-request-id"}'
+
 /**
  * 出网走 upstream.ts 的 dispatch：只给「字符串 URL + 普通 init」，头部是键已小写的
  * 普通对象（不能传 Request —— 邻居插件换了 globalThis.fetch 后会认不出）。
@@ -148,6 +151,7 @@ function stubUpstream(options: {
   creditIds?: string[]
   creditFrameIds?: string[]
   serverIds?: string[]
+  gateIds?: string[]
 } = {}): void {
   let aCalls = 0
   const capTimes = options.capTimes ?? (options.tpmTimes === undefined ? Number.POSITIVE_INFINITY : 0)
@@ -157,8 +161,9 @@ function stubUpstream(options: {
   const creditIds = new Set(options.creditIds ?? [])
   const creditFrameIds = new Set(options.creditFrameIds ?? [])
   const serverIds = new Set(options.serverIds ?? [])
+  const gateIds = new Set(options.gateIds ?? [])
   const callsByToken = new Map<string, number>()
-  const byId = capIds.size > 0 || capOnceIds.size > 0 || creditIds.size > 0 || creditFrameIds.size > 0 || serverIds.size > 0
+  const byId = capIds.size > 0 || capOnceIds.size > 0 || creditIds.size > 0 || creditFrameIds.size > 0 || serverIds.size > 0 || gateIds.size > 0
   vi.stubGlobal('fetch', vi.fn(async (_input: unknown, init?: { headers?: unknown }) => {
     const token = authTokenOf(init)
     seenTokens.push(token)
@@ -172,6 +177,9 @@ function stubUpstream(options: {
       }
       if (serverIds.has(id)) {
         return new Response('{"message":"upstream internal error"}', { status: 500, headers: { 'content-type': 'application/json' } })
+      }
+      if (gateIds.has(id)) {
+        return new Response(GATE_BODY, { status: 429, headers: { 'content-type': 'application/json' } })
       }
       if (capIds.has(id) || (capOnceIds.has(id) && calls === 1)) {
         return new Response(CAP_BODY, { status: 400, headers: { 'content-type': 'application/json' } })
@@ -199,6 +207,7 @@ async function start(
     creditIds?: string[]
     creditFrameIds?: string[]
     serverIds?: string[]
+    gateIds?: string[]
   } = {},
 ): Promise<void> {
   ids = accountIds
@@ -682,6 +691,22 @@ describe('5xx cooldown escalation', () => {
     expect(observed[4]).toBeGreaterThan(29_000)
     expect(observed[4]).toBeLessThanOrEqual(30_500)
   }, 20_000)
+})
+
+// API 网关限流（APIG.0308）窗口 1 分钟：冷却必须盖过它，否则解冻即再撞；同时别把
+// 网关英文原文直接甩给用户（issue #22 后续，纯本地退避）。
+describe('gateway throttle (APIG.0308)', () => {
+  const coolMsOf = (id: string): number => (pool.get(id)?.coolUntil ?? 0) - Date.now()
+
+  it('cools past the 1-minute gateway window and explains in Chinese', async () => {
+    await start(['A'], { gateIds: ['A'] })
+    const res = await post(port, bearer)
+    expect(res.status).toBe(429)
+    expect(res.text).toContain('网关')
+    expect(res.text).not.toContain('throttling threshold')
+    expect(coolMsOf('A')).toBeGreaterThan(60_000)
+    expect(coolMsOf('A')).toBeLessThanOrEqual(70_000)
+  }, 10_000)
 })
 
 describe('stream-frame auth errors', () => {
