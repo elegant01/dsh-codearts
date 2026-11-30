@@ -147,6 +147,7 @@ function stubUpstream(options: {
   capOnceIds?: string[]
   creditIds?: string[]
   creditFrameIds?: string[]
+  serverIds?: string[]
 } = {}): void {
   let aCalls = 0
   const capTimes = options.capTimes ?? (options.tpmTimes === undefined ? Number.POSITIVE_INFINITY : 0)
@@ -155,8 +156,9 @@ function stubUpstream(options: {
   const capOnceIds = new Set(options.capOnceIds ?? [])
   const creditIds = new Set(options.creditIds ?? [])
   const creditFrameIds = new Set(options.creditFrameIds ?? [])
+  const serverIds = new Set(options.serverIds ?? [])
   const callsByToken = new Map<string, number>()
-  const byId = capIds.size > 0 || capOnceIds.size > 0 || creditIds.size > 0 || creditFrameIds.size > 0
+  const byId = capIds.size > 0 || capOnceIds.size > 0 || creditIds.size > 0 || creditFrameIds.size > 0 || serverIds.size > 0
   vi.stubGlobal('fetch', vi.fn(async (_input: unknown, init?: { headers?: unknown }) => {
     const token = authTokenOf(init)
     seenTokens.push(token)
@@ -167,6 +169,9 @@ function stubUpstream(options: {
       if (creditFrameIds.has(id)) return sseResponse([CREDIT_FRAME])
       if (creditIds.has(id)) {
         return new Response(CREDIT_BODY, { status: 400, headers: { 'content-type': 'application/json' } })
+      }
+      if (serverIds.has(id)) {
+        return new Response('{"message":"upstream internal error"}', { status: 500, headers: { 'content-type': 'application/json' } })
       }
       if (capIds.has(id) || (capOnceIds.has(id) && calls === 1)) {
         return new Response(CAP_BODY, { status: 400, headers: { 'content-type': 'application/json' } })
@@ -193,6 +198,7 @@ async function start(
     capOnceIds?: string[]
     creditIds?: string[]
     creditFrameIds?: string[]
+    serverIds?: string[]
   } = {},
 ): Promise<void> {
   ids = accountIds
@@ -642,6 +648,40 @@ describe('no-account error message', () => {
     expect(res.text).toContain('约 120 秒')
     expect(seenTokens.length).toBe(0)
   })
+})
+
+// issue #22 辅建议：5xx 多为瞬时抖动，首次只冷却 4s；连续 5xx 翻倍、封顶 30s。
+// 内联等待落地后冷却时长就是用户实打实的等待，把软限流的 30s 借给 5xx 属于保守误伤。
+describe('5xx cooldown escalation', () => {
+  const coolMsOf = (id: string): number => (pool.get(id)?.coolUntil ?? 0) - Date.now()
+
+  it('cools a 5xx account for ~4s, not the 30s soft-rate window', async () => {
+    await start(['A'], { serverIds: ['A'] })
+    const res = await post(port, bearer)
+    expect(res.status).toBe(502)
+    expect(coolMsOf('A')).toBeGreaterThan(3_000)
+    expect(coolMsOf('A')).toBeLessThanOrEqual(5_200)
+  }, 10_000)
+
+  it('doubles the cooldown on consecutive 5xx and caps at 30s', async () => {
+    await start(['A'], { serverIds: ['A'] })
+    const observed: number[] = []
+    for (let i = 0; i < 5; i += 1) {
+      pool.cooldown('A', 0, 'test-reset')
+      await post(port, bearer)
+      observed.push(coolMsOf('A'))
+    }
+    expect(observed[0]).toBeGreaterThan(3_000)
+    expect(observed[0]).toBeLessThanOrEqual(5_200)
+    expect(observed[1]).toBeGreaterThan(7_000)
+    expect(observed[1]).toBeLessThanOrEqual(9_200)
+    expect(observed[2]).toBeGreaterThan(15_000)
+    expect(observed[2]).toBeLessThanOrEqual(17_200)
+    expect(observed[3]).toBeGreaterThan(29_000)
+    expect(observed[3]).toBeLessThanOrEqual(30_500)
+    expect(observed[4]).toBeGreaterThan(29_000)
+    expect(observed[4]).toBeLessThanOrEqual(30_500)
+  }, 20_000)
 })
 
 describe('stream-frame auth errors', () => {

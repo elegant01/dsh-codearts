@@ -254,8 +254,17 @@ const QUEUE_RETRY_GAP = 5_000
 const QUEUE_WAIT_LIMIT_MS = 15 * 60_000
 /** 空帧间隔：宿主按「可解析的流事件」算 90 秒空闲，20 秒留足余量。 */
 const QUEUE_HEARTBEAT_MS = 20_000
-/** 上游 5xx 后短时冷却该账号。 */
+/**
+ * 软限流的冷却：上游实测真的会拒约 30 秒、且无 Retry-After 头（issue #22）。
+ * 这是上游的罚站时长，不动。
+ */
 const SERVER_COOLDOWN_MS = 30_000
+/**
+ * 上游 5xx 的首次冷却：5xx 多为瞬时抖动，几秒即恢复。借用软限流的 30 秒属于
+ * 保守误伤 —— 内联等待落地后，冷却时长就是用户实打实的等待（issue #22）。
+ * 连续 5xx 按倍数递增、封顶到 SERVER_COOLDOWN_MS，避免持续故障被短冷却连打。
+ */
+const SERVER_5XX_COOLDOWN_MS = 4_000
 /** 零散错误累计到阈值后冷却该账号。 */
 const ERROR_COOLDOWN_MS = 60_000
 /**
@@ -363,6 +372,11 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
   const queueRetryGapMs = options.queueRetryGapMs ?? QUEUE_RETRY_GAP
   // 账号池。空池起步，每次请求前用 store.ids() 对齐（新增/删除账号自动跟上）。
   const pool = options.pool ?? new CodeArtsAccountPool([])
+  /**
+   * 连续 5xx 次数（按账号）：5xx 冷却按 4s 起翻倍递增、封顶 30s（issue #22 辅建议）。
+   * 跨请求保留，任何非 5xx 结果（成功、软限流、客户端错误）清零。
+   */
+  const serverStreaks = new Map<string, number>()
 
   const SHARED_SECRET = randomBytes(32).toString('base64url')
 
@@ -762,6 +776,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
           }
           if (result.ok) {
             pool.noteSuccess(id)
+            serverStreaks.delete(id)
             await pipeToResponse(res, result.stream, controller.signal, { accountId: id, model: prepared.model, startedAt: requestStartedAt }, opened.head)
             return
           }
@@ -769,6 +784,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
           lastAccountId = id
           lastStatus = result.status
           lastMessage = result.message
+          if (result.kind !== 'server') serverStreaks.delete(id)
 
           if (isConcurrencyCap(result)) {
             // 账号没坏，只是槽位暂时满了：记一个「优先避开」的提示，换下一个号。
@@ -815,7 +831,17 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
             pool.cooldown(id, CREDIT_COOLDOWN_MS, '该账号积分已耗尽（TM.00001050），额度刷新或领取积分后恢复')
             continue
           }
-          if (result.kind === 'server' || result.kind === 'soft_rate') {
+          if (result.kind === 'server') {
+            // 5xx 多为瞬时抖动（issue #22 辅建议）：首次只冷却 4s，连续 5xx 翻倍，
+            // 封顶到软限流的 30s。内联等待落地后，冷却时长就是用户实打实的等待。
+            const streak = (serverStreaks.get(id) ?? 0) + 1
+            serverStreaks.set(id, streak)
+            const cooldownMs = Math.min(SERVER_COOLDOWN_MS, SERVER_5XX_COOLDOWN_MS * 2 ** Math.min(streak - 1, 10))
+            pool.cooldown(id, cooldownMs, result.message)
+            debug?.(`server 5xx cooldown account=${id} streak=${streak} ms=${cooldownMs}`)
+            break
+          }
+          if (result.kind === 'soft_rate') {
             pool.cooldown(id, SERVER_COOLDOWN_MS, result.message)
             break
           }
@@ -893,6 +919,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
               // 实测时长；主循环里的普通成功不能当这个样本（见 pool.noteCapRelease）。
               pool.noteCapRelease(queueAccount)
               pool.noteSuccess(queueAccount)
+              serverStreaks.delete(queueAccount)
               await pipeToResponse(res, result.stream, controller.signal, { accountId: queueAccount, model: opened.prepared.model, startedAt: requestStartedAt }, opened.head)
               return
             }
@@ -969,6 +996,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
           }
           if (opened.result.ok) {
             pool.noteSuccess(id)
+            serverStreaks.delete(id)
             await pipeToResponse(res, opened.result.stream, controller.signal, { accountId: id, model: opened.prepared.model, startedAt: requestStartedAt }, opened.head)
             return
           }
