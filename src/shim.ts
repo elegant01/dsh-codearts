@@ -727,6 +727,8 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     let queueWaitedMs = 0
     let localSlotWaitedMs = 0
     let cooldownWaitedMs = 0
+    /** 冷却等待时已经先开了 SSE（空帧保活）：之后的失败只能走流内错误帧。 */
+    let streamStarted = false
     let lastKind: UpstreamErrorKind | undefined
     let lastAccountId: string | undefined
     let lastStatus = 0
@@ -875,10 +877,16 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
         const thawBudget = rotateDeadline - ATTEMPT_RESERVE_MS - Date.now()
         if (thawAt === undefined || thawBudget <= 0) break
         if (thawAt - Date.now() > thawBudget) break
+        // 等待会吃掉宿主 90 秒空闲死线的预算：等 50 秒后，大上下文请求的首 token
+        // 只剩约 40 秒，整单死于 idle timeout（issue #24）。先开流、每 20 秒发一个
+        // 空 delta —— 宿主只认可解析的流事件，空帧把死线续上，首 token 拿回完整预算。
+        const heartbeat = startHeartbeat(checked.model)
+        streamStarted = true
         const coolingSince = Date.now()
         debug?.(`cooldown wait start req=${requestTag} thawIn=${thawAt - coolingSince}ms`)
         const thawed = await pool.waitForCooldownEnd(thawBudget, controller.signal)
         cooldownWaitedMs += Date.now() - coolingSince
+        heartbeat.stop()
         debug?.(`cooldown wait ${thawed ? 'done' : 'timeout'} req=${requestTag} waited=${Date.now() - coolingSince}ms`)
         if (!thawed) break
         continue
@@ -948,7 +956,8 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     if (lastKind === undefined) {
       const none = noAccountError(pool.list(), pool.pausedIds())
       usage?.noteFailure(none.kind)
-      writeOpenAIError(res, none.status, none.kind, none.message)
+      if (streamStarted) failStream(res, none.message, none.kind)
+      else writeOpenAIError(res, none.status, none.kind, none.message)
       return
     }
     // 排队等过就明说等过多久：否则用户不知道插件已经努力过，只会觉得「又失败了」。
@@ -960,7 +969,8 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     const waited = waits.length > 0 ? `（本地已${waits.join('、')}）` : ''
     const failedKind = isQueueRejectText(lastMessage) ? 'queued' : lastKind
     usage?.noteFailure(failedKind, lastAccountId)
-    writeOpenAIError(res, KIND_STATUS[lastKind], failedKind, `${explanation}${waited}`)
+    if (streamStarted) failStream(res, `${explanation}${waited}`, failedKind)
+    else writeOpenAIError(res, KIND_STATUS[lastKind], failedKind, `${explanation}${waited}`)
 
     /**
      * 「一直等到轮到」：提前开流保住宿主连接，轮询这张票直到 working，再发请求。
@@ -1053,11 +1063,11 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     }
 
     /** 响应头已经发出之后的失败：只能作为流内错误帧交代，不能再改状态码。 */
-    function failStream(response: ServerResponse, message: string): void {
+    function failStream(response: ServerResponse, message: string, code = 'queued'): void {
       if (!response.writable || response.writableEnded) return
       response.write(`data: ${JSON.stringify({
         choices: [{ index: 0, delta: { content: '' }, finish_reason: 'stop' }],
-        error: { code: 'queued', message },
+        error: { code, message },
       })}\n\n`)
       response.end('data: [DONE]\n\n')
     }

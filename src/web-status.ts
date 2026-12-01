@@ -23,7 +23,7 @@ import { CODEARTS_VERSION } from './version.ts'
 // 卡片只认 web-status 这一份状态契约，所以契约里用到的积分类型要跟着转出去 ——
 // 否则 client 侧只能越过本模块去直引 credits.ts。
 export type { CodeArtsCreditSnapshot, CodeArtsCreditState } from './credits.ts'
-import { hostIsLoopback, originIsLoopback } from './loopback.ts'
+import { hostIsTrusted, originIsTrusted } from './loopback.ts'
 import { probePiAiCompat } from './pi-ai-compat.ts'
 import {
   chatStream,
@@ -617,7 +617,10 @@ function json(res: ServerResponse, status: number, body: unknown): void {
 }
 
 function loopbackRequest(req: IncomingMessage): boolean {
-  return hostIsLoopback(req.headers.host) && originIsLoopback(req.headers.origin)
+  // DSH webserver 绑局域网 IP 时浏览器只能拿这个 IP 当 Host（issue #25）：
+  // 除回环外，也信任请求实际落到的本机地址。
+  const localAddress = req.socket?.localAddress
+  return hostIsTrusted(req.headers.host, localAddress) && originIsTrusted(req.headers.origin, localAddress)
 }
 
 function safeMessage(error: unknown): string {
@@ -1367,7 +1370,7 @@ function tokenDeleteHandler(deps: CodeArtsStatusRouteOptions) {
       json(res, 405, { error: 'method not allowed' })
       return
     }
-    if (!hostIsLoopback(req.headers.host) || !originIsLoopback(req.headers.origin)) {
+    if (!loopbackRequest(req)) {
       json(res, 403, { error: 'request-not-trusted' })
       return
     }
@@ -1825,7 +1828,7 @@ function loginStartHandler(
       json(res, 405, { error: 'method not allowed' })
       return
     }
-    if (!hostIsLoopback(req.headers.host) || !originIsLoopback(req.headers.origin)) {
+    if (!loopbackRequest(req)) {
       json(res, 403, { error: 'request-not-trusted' })
       return
     }
@@ -1884,7 +1887,7 @@ function loginPollHandler(
       json(res, 405, { error: 'method not allowed' })
       return
     }
-    if (!hostIsLoopback(req.headers.host) || !originIsLoopback(req.headers.origin)) {
+    if (!loopbackRequest(req)) {
       json(res, 403, { error: 'request-not-trusted' })
       return
     }

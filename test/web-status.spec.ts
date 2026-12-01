@@ -94,8 +94,10 @@ function mockReq(
   url: string,
   headers: Record<string, string> = {},
   body?: string,
+  localAddress?: string,
 ): IncomingMessage {
   const req: Record<string, unknown> = { method, url, headers: { host: '127.0.0.1:3080', ...headers } }
+  if (localAddress !== undefined) req.socket = { localAddress }
   if (body !== undefined) {
     req.on = (event: string, callback: (chunk?: Buffer) => void): unknown => {
       if (event === 'data') callback(Buffer.from(body))
@@ -127,9 +129,10 @@ async function call(
   url: string,
   headers: Record<string, string> = {},
   requestBody?: string,
+  localAddress?: string,
 ): Promise<{ status: number; body: Record<string, unknown> | undefined }> {
   const { res, status, body } = mockRes()
-  await handler(mockReq(method, url, headers, requestBody), res)
+  await handler(mockReq(method, url, headers, requestBody, localAddress), res)
   return { status: status(), body: body() }
 }
 
@@ -516,6 +519,32 @@ describe('GET /api/codearts/status', () => {
     const res = await call(routes.get(CODEARTS_STATUS_PATH)!, 'GET', CODEARTS_STATUS_PATH)
     expect(res.body?.status).toBe('signed-in')
     expect((res.body?.accounts as { id: string }[]).map(a => a.id)).toEqual(['uid-a'])
+  })
+
+  // issue #25：DSH webserver 绑局域网 IP 时，浏览器发的 Host/Origin 都是那个 IP，
+  // 以前只认回环地址，整组路由 403。信任「连接实际落到的本机地址」即可恢复。
+  it('accepts a LAN-bound request whose Host matches the socket local address', async () => {
+    const res = await call(
+      routes.get(CODEARTS_STATUS_PATH)!,
+      'GET',
+      CODEARTS_STATUS_PATH,
+      { host: '192.168.1.5:3080', origin: 'http://192.168.1.5:3080' },
+      undefined,
+      '192.168.1.5',
+    )
+    expect(res.status).toBe(200)
+  })
+
+  it('still rejects a cross-site Origin even when the Host matches the local address', async () => {
+    const res = await call(
+      routes.get(CODEARTS_STATUS_PATH)!,
+      'GET',
+      CODEARTS_STATUS_PATH,
+      { host: '192.168.1.5:3080', origin: 'https://evil.example' },
+      undefined,
+      '192.168.1.5',
+    )
+    expect(res.status).toBe(403)
   })
 
   // 底部那一行要把倍率印成**独立的一段**（`Model X · x0.18`），所以模型条目除了带

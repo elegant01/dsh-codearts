@@ -97,6 +97,37 @@ function post(port: number, bearer: string): Promise<{ status: number; text: str
   })
 }
 
+/** 发起一次聊天并记下每个响应块到达的相对时刻（用来验证等待期间的空帧保活）。 */
+function postStream(port: number, bearer: string): Promise<{ status: number; text: string; chunks: { at: number; text: string }[] }> {
+  return new Promise((resolve, reject) => {
+    const startedAt = Date.now()
+    const payload = JSON.stringify({ model: 'GLM-5.2', messages: [{ role: 'user', content: 'hi' }], stream: true })
+    const req = httpRequest({
+      host: '127.0.0.1',
+      port,
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        host: `127.0.0.1:${port}`,
+        authorization: `Bearer ${bearer}`,
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+      },
+    }, res => {
+      const chunks: { at: number; text: string }[] = []
+      res.on('data', (chunk: Buffer) => chunks.push({ at: Date.now() - startedAt, text: chunk.toString('utf8') }))
+      res.on('end', () => resolve({
+        status: res.statusCode ?? 0,
+        text: chunks.map(chunk => chunk.text).join(''),
+        chunks,
+      }))
+    })
+    req.on('error', reject)
+    req.write(payload)
+    req.end()
+  })
+}
+
 /** 发起一次聊天，`abortAfterMs` 之后模拟用户点「停止生成」（断开连接）。 */
 function postAbortable(port: number, bearer: string, abortAfterMs: number): Promise<void> {
   return new Promise(resolve => {
@@ -643,6 +674,25 @@ describe('no-account error message', () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(150)
     // 冷却期内一次失败都没记：等到了解冻才真正发请求。
     expect(seenTokens).toEqual([TOKEN_A])
+  }, 10_000)
+
+  // issue #24：等待 50 秒后，大上下文请求的首 token 只剩约 40 秒，整单死于宿主
+  // 90 秒 idle timeout。等待期间先开流、发空 delta 保活，首 token 拿回完整预算。
+  it('keeps the host idle deadline alive with empty frames while waiting out a cooldown', async () => {
+    await start(['A'], { capTimes: 0 })
+    pool.sync(['A'])
+    pool.cooldown('A', 1_200, 'upstream 500')
+
+    const res = await postStream(port, bearer)
+
+    expect(res.status).toBe(200)
+    expect(res.text).toContain('来自 B')
+    const first = res.chunks[0]
+    expect(first).toBeDefined()
+    // 冷却还没结束就先到了一个空帧，真正的上游内容在解冻后才来。
+    expect(first!.at).toBeLessThan(600)
+    expect(first!.text).toContain('"delta":{}')
+    expect(first!.text).not.toContain('来自 B')
   }, 10_000)
 
   // 超预算的冷却照旧快速失败：积分耗尽的 30 分钟冷却不可能在一条请求里等完。

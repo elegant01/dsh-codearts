@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { LOOPBACK_HOSTS, hostIsLoopback, hostnameOfHost, originIsLoopback } from '../src/loopback.ts'
+import {
+  LOOPBACK_HOSTS,
+  hostIsLoopback,
+  hostIsTrusted,
+  hostMatchesLocalAddress,
+  hostnameOfHost,
+  originIsLoopback,
+  originIsTrusted,
+} from '../src/loopback.ts'
 
 describe('hostnameOfHost', () => {
   it('strips the port from an IPv4 host', () => {
@@ -53,6 +61,51 @@ describe('hostIsLoopback', () => {
     expect(hostIsLoopback('::')).toBe(false)
     expect(LOOPBACK_HOSTS.has('0.0.0.0')).toBe(false)
     expect(LOOPBACK_HOSTS.has('::')).toBe(false)
+  })
+})
+
+// issue #25：webserver 绑局域网 IP（没监听回环）时，浏览器只能拿那个 IP 当 Host。
+describe('hostMatchesLocalAddress', () => {
+  it('matches the address the connection actually landed on', () => {
+    expect(hostMatchesLocalAddress('192.168.1.5:3080', '192.168.1.5')).toBe(true)
+    expect(hostMatchesLocalAddress('10.0.0.7', '10.0.0.7')).toBe(true)
+  })
+
+  it('normalizes IPv4-mapped IPv6 local addresses and bracketed IPv6 hosts', () => {
+    expect(hostMatchesLocalAddress('192.168.1.5:3080', '::ffff:192.168.1.5')).toBe(true)
+    expect(hostMatchesLocalAddress('[fe80::1]:3080', 'fe80::1%eth0')).toBe(true)
+  })
+
+  it('rejects other addresses, hostnames, and missing values', () => {
+    expect(hostMatchesLocalAddress('evil.example', '192.168.1.5')).toBe(false)
+    expect(hostMatchesLocalAddress('192.168.1.6:3080', '192.168.1.5')).toBe(false)
+    expect(hostMatchesLocalAddress('192.168.1.5:3080', undefined)).toBe(false)
+    expect(hostMatchesLocalAddress(undefined, '192.168.1.5')).toBe(false)
+  })
+})
+
+describe('hostIsTrusted', () => {
+  it('keeps accepting loopback hosts without a local address', () => {
+    expect(hostIsTrusted('127.0.0.1:3080')).toBe(true)
+    expect(hostIsTrusted('localhost:3080')).toBe(true)
+  })
+
+  it('accepts the LAN address only when it is the connection local address', () => {
+    expect(hostIsTrusted('192.168.1.5:3080', '192.168.1.5')).toBe(true)
+    // DNS-rebinding 页面发的是自己的域名，对不上连接的本机地址。
+    expect(hostIsTrusted('evil.example:3080', '192.168.1.5')).toBe(false)
+  })
+})
+
+describe('originIsTrusted', () => {
+  it('accepts a same-origin LAN request, absent Origin still passes', () => {
+    expect(originIsTrusted('http://192.168.1.5:3080', '192.168.1.5')).toBe(true)
+    expect(originIsTrusted(undefined, '192.168.1.5')).toBe(true)
+  })
+
+  it('rejects a cross-site Origin even with a LAN local address', () => {
+    expect(originIsTrusted('https://evil.example', '192.168.1.5')).toBe(false)
+    expect(originIsTrusted('not a url', '192.168.1.5')).toBe(false)
   })
 })
 
