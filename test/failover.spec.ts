@@ -239,6 +239,9 @@ async function start(
     creditFrameIds?: string[]
     serverIds?: string[]
     gateIds?: string[]
+    gatewayCooldownMs?: number
+    cooldownWaitStepMs?: number
+    cooldownWaitBudgetMs?: number
   } = {},
 ): Promise<void> {
   ids = accountIds
@@ -254,6 +257,9 @@ async function start(
     } as never,
     catalog: { current: () => [] } as never,
     pool,
+    gatewayCooldownMs: options.gatewayCooldownMs,
+    cooldownWaitStepMs: options.cooldownWaitStepMs,
+    cooldownWaitBudgetMs: options.cooldownWaitBudgetMs,
   })
   await shim.ready
   port = Number(new URL(shim.baseUrl()).port)
@@ -694,6 +700,29 @@ describe('no-account error message', () => {
     expect(first!.text).toContain('"delta":{}')
     expect(first!.text).not.toContain('来自 B')
   }, 10_000)
+
+  // issue #24 后续：响应头已经以 200 发出后，等待后再撞如果写成流内错误，宿主会
+  // 把它当成功、不再重试。持续限流时应当自己再等下一轮，而不是第一次再撞就交棒。
+  it('absorbs repeated gateway throttles instead of delivering a non-retryable stream error', async () => {
+    await start(['A'], { gatewayCooldownMs: 300, cooldownWaitStepMs: 1_000, cooldownWaitBudgetMs: 5_000 })
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      calls += 1
+      return calls <= 3
+        ? new Response(GATE_BODY, { status: 429, headers: { 'content-type': 'application/json' } })
+        : sseResponse(OK_CHUNKS)
+    }))
+
+    // 首击还没等过冷却：直接 429 交给宿主重试。
+    const first = await post(port, bearer)
+    expect(first.status).toBe(429)
+
+    // 宿主重试（新请求）：进入内联等待 → 解冻重发再撞 → 继续等 → 最终成功。
+    const res = await post(port, bearer)
+    expect(res.status).toBe(200)
+    expect(res.text).toContain('来自 B')
+    expect(calls).toBe(4)
+  }, 20_000)
 
   // 超预算的冷却照旧快速失败：积分耗尽的 30 分钟冷却不可能在一条请求里等完。
   it('says how long the cooldown lasts when it outlasts the wait budget', async () => {

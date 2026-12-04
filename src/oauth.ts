@@ -256,6 +256,14 @@ export interface LoginSession {
   port: number
   promise: Promise<OAuthToken>
   close: () => void
+  /**
+   * 远程部署的兜底：把浏览器地址栏里的完整回调 URL 交回服务端（issue #26）。
+   *
+   * 浏览器在另一台机器上时，华为 302 到的 `127.0.0.1:<port>` 是用户自己的电脑，
+   * 到不了服务器上的回调口。code 是一次性的、PKCE verifier 只留在本进程，用户
+   * 把地址栏里的回调地址粘回来和它自动落回回调口是等价的。
+   */
+  submitCallbackUrl: (callbackUrl: string) => { ok: true } | { ok: false; error: string }
 }
 
 export async function startLogin(cfg: LoginConfig = defaultLoginConfig()): Promise<LoginSession> {
@@ -263,9 +271,15 @@ export async function startLogin(cfg: LoginConfig = defaultLoginConfig()): Promi
   const { verifier, challenge, method } = pkce()
   const dpopJWK = newDPoPPrivateJWK()
 
+  /** 交给等待队列；回调口收到 code 和「粘贴回调地址」共用这一条路。 */
+  let deliver: (code: string) => void = () => {}
+
   const codeCh = await new Promise<{ port: number; server: http.Server; take: () => Promise<string> }>((resolve) => {
     const server = http.createServer()
     const waiters: ((code: string) => void)[] = []
+    const handOver = (code: string): void => {
+      for (const w of waiters.splice(0)) w(code)
+    }
     server.on('request', (req, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1')
       if (u.pathname !== REDIRECT_PATH) {
@@ -294,11 +308,12 @@ export async function startLogin(cfg: LoginConfig = defaultLoginConfig()): Promi
           'Cache-Control': 'no-store',
         })
         res.end(CALLBACK_HTML)
-        if (c) for (const w of waiters.splice(0)) w(c)
+        if (c) handOver(c)
       }
     })
     server.listen(0, '127.0.0.1', () => {
       const port = (server.address() as AddressInfo).port
+      deliver = handOver
       resolve({
         port,
         server,
@@ -320,5 +335,23 @@ export async function startLogin(cfg: LoginConfig = defaultLoginConfig()): Promi
     }
   })()
 
-  return { url, port: codeCh.port, promise, close: () => codeCh.server.close() }
+  const submitCallbackUrl = (callbackUrl: string): { ok: true } | { ok: false; error: string } => {
+    let parsed: URL
+    try {
+      parsed = new URL(callbackUrl.trim())
+    } catch {
+      return { ok: false, error: '回调地址不是合法 URL' }
+    }
+    if (parsed.pathname !== REDIRECT_PATH) {
+      return { ok: false, error: `回调地址的路径应为 ${REDIRECT_PATH}` }
+    }
+    const code = parsed.searchParams.get('code')
+    if (code === null || code === '') {
+      return { ok: false, error: '回调地址里没有 code 参数' }
+    }
+    deliver(code)
+    return { ok: true }
+  }
+
+  return { url, port: codeCh.port, promise, close: () => codeCh.server.close(), submitCallbackUrl }
 }

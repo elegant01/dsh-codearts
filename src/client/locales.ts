@@ -75,6 +75,13 @@ export interface CodeArtsSettingsKey {
   openManually: string
   manualToken: string
   loginFailed: string
+  /** 远程部署：浏览器回调打不到服务器时，粘贴地址栏里的回调地址（issue #26）。 */
+  remoteCallbackHint: string
+  remoteCallbackLabel: string
+  remoteCallbackPlaceholder: string
+  remoteCallbackSubmit: string
+  remoteCallbackSubmitted: string
+  remoteCallbackFailed: string
   modelsLoading: string
   usageTitle: string
   usageToday: string
@@ -324,6 +331,12 @@ export const zh: CodeArtsSettingsKey = {
   openManually: '若未自动打开，请手动访问：',
   manualToken: '手动粘贴 token（降级）',
   loginFailed: '登录失败，请重试',
+  remoteCallbackHint: '远程部署？浏览器打不开服务器上的回调地址时，把地址栏里的完整回调地址粘贴到这里。',
+  remoteCallbackLabel: '回调地址',
+  remoteCallbackPlaceholder: 'http://127.0.0.1:xxxxx/oauth/callback?code=…',
+  remoteCallbackSubmit: '提交回调地址',
+  remoteCallbackSubmitted: '已提交，正在换取 token…',
+  remoteCallbackFailed: '提交失败：{message}',
   modelsLoading: '模型勾选区加载中…（若长期不出现，请确认已登录且 DSH 已完全重启）',
   usageTitle: '本机用量',
   usageToday: '今日',
@@ -554,6 +567,12 @@ export const en: CodeArtsSettingsKey = {
   openManually: 'If it did not open automatically, visit:',
   manualToken: 'Paste token manually (fallback)',
   loginFailed: 'Sign-in failed, please retry',
+  remoteCallbackHint: 'Remote deployment? If the browser cannot reach the callback on the server, paste the full callback URL from its address bar here.',
+  remoteCallbackLabel: 'Callback URL',
+  remoteCallbackPlaceholder: 'http://127.0.0.1:xxxxx/oauth/callback?code=…',
+  remoteCallbackSubmit: 'Submit callback URL',
+  remoteCallbackSubmitted: 'Submitted; exchanging token…',
+  remoteCallbackFailed: 'Submit failed: {message}',
   modelsLoading: 'Loading model selection… (if it never appears, make sure you are signed in and DSH was fully restarted)',
   usageTitle: 'Local usage',
   usageToday: 'Today',

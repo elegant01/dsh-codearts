@@ -48,6 +48,7 @@ import {
   CODEARTS_CONCURRENCY_PATH,
   CODEARTS_CONTEXT_WINDOW_PATH,
   CODEARTS_DOCTOR_PATH,
+  CODEARTS_LOGIN_CALLBACK_PATH,
   CODEARTS_LOGIN_PATH,
   CODEARTS_LOGIN_STATUS_PATH,
   CODEARTS_MAX_TOKENS_PATH,
@@ -172,13 +173,17 @@ afterEach(async () => {
 })
 
 /** 一次假登录：startLogin 返回一个由测试手动控制的会话。 */
-function fakeLogin(url = 'https://codearts.huaweicloud.com/portal/authorize?fake=1') {
+function fakeLogin(
+  url = 'https://codearts.huaweicloud.com/portal/authorize?fake=1',
+  submitCallbackUrl: (callback: string) => { ok: true } | { ok: false; error: string } = () => ({ ok: true }),
+) {
   const outcome = deferred<Parameters<typeof credentialFromOAuth>[0]>()
   startLoginMock.mockResolvedValue({
     url,
     port: 49000,
     promise: outcome.promise,
     close: () => {},
+    submitCallbackUrl,
   })
   return outcome
 }
@@ -247,6 +252,51 @@ describe('login flow', () => {
 
   it('reports idle for a session that never existed', async () => {
     expect((await poll('https://nope.example/')).body?.status).toBe('idle')
+  })
+
+  // issue #26：远程部署时浏览器回调落在用户本机，卡片把地址栏里的回调地址粘回来。
+  it('hands a pasted callback URL to the active login session', async () => {
+    const submit = vi.fn((_callback: string) => ({ ok: true as const }))
+    fakeLogin(undefined, submit)
+    await call(routes.get(CODEARTS_LOGIN_PATH)!, POST, CODEARTS_LOGIN_PATH)
+    const sessionUrl = 'https://codearts.huaweicloud.com/portal/authorize?fake=1'
+    const callback = 'http://127.0.0.1:49000/oauth/callback?code=abc&state=x'
+    const res = await call(
+      routes.get(CODEARTS_LOGIN_CALLBACK_PATH)!,
+      POST,
+      `${CODEARTS_LOGIN_CALLBACK_PATH}?url=${encodeURIComponent(sessionUrl)}`,
+      { 'content-type': 'application/json' },
+      JSON.stringify({ callback }),
+    )
+    expect(res.status).toBe(200)
+    expect(res.body?.status).toBe('submitted')
+    expect(submit).toHaveBeenCalledWith(callback)
+  })
+
+  it('rejects a callback URL the session cannot parse', async () => {
+    fakeLogin(undefined, () => ({ ok: false, error: '回调地址里没有 code 参数' }))
+    await call(routes.get(CODEARTS_LOGIN_PATH)!, POST, CODEARTS_LOGIN_PATH)
+    const sessionUrl = 'https://codearts.huaweicloud.com/portal/authorize?fake=1'
+    const res = await call(
+      routes.get(CODEARTS_LOGIN_CALLBACK_PATH)!,
+      POST,
+      `${CODEARTS_LOGIN_CALLBACK_PATH}?url=${encodeURIComponent(sessionUrl)}`,
+      { 'content-type': 'application/json' },
+      JSON.stringify({ callback: 'http://127.0.0.1:49000/oauth/callback' }),
+    )
+    expect(res.status).toBe(400)
+    expect(res.body?.error).toContain('code')
+  })
+
+  it('answers 404 for an unknown login session', async () => {
+    const res = await call(
+      routes.get(CODEARTS_LOGIN_CALLBACK_PATH)!,
+      POST,
+      `${CODEARTS_LOGIN_CALLBACK_PATH}?url=${encodeURIComponent('https://nope.example/')}`,
+      { 'content-type': 'application/json' },
+      JSON.stringify({ callback: 'http://127.0.0.1:49000/oauth/callback?code=abc' }),
+    )
+    expect(res.status).toBe(404)
   })
 
   // issue #1：账号被禁用后，「重新登录」必须把池里的 disabled 清掉，否则登录也救不回来。

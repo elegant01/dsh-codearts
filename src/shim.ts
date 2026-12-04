@@ -93,6 +93,12 @@ export interface CodeArtsShimOptions {
   localSlotWaitMs?: number
   /** 上游回排队拒绝后的首次退避（缺省 5 秒，之后翻倍）。测试用它把等待压到毫秒级。 */
   queueRetryGapMs?: number
+  /** 单轮冷却等待上限（缺省 70 秒）。测试用它把等待压到毫秒级。 */
+  cooldownWaitStepMs?: number
+  /** 一条请求累计冷却等待预算（缺省 200 秒）。测试用它把等待压到毫秒级。 */
+  cooldownWaitBudgetMs?: number
+  /** 网关限流冷却时长（缺省 65 秒）。测试用它把冷却压到毫秒级。 */
+  gatewayCooldownMs?: number
   /**
    * 「排队时一直等到轮到」（每次请求实时读，缺省关）。
    *
@@ -225,8 +231,9 @@ const ROTATE_MAX_ATTEMPTS = 6
 /**
  * 轮换最多跑几轮：每轮重新按账号试一遍。轮间要么等本地槽位释放（槽满），
  * 要么等冷却到点解冻（全在冷却）—— 两种都会让时间往前走，所以是有限的。
+ * 基础需要 4 轮（3 次冷却等待 + 最后那次重发）；多号错峰解冻再留一轮余量。
  */
-const ROTATE_MAX_ROUNDS = 3
+const ROTATE_MAX_ROUNDS = 5
 /** 开始下一次尝试前必须留下的预算：一次挂号短探（默认 5 秒）再加一次开流。 */
 const ATTEMPT_RESERVE_MS = 20_000
 /**
@@ -244,6 +251,21 @@ const ATTEMPT_RESERVE_MS = 20_000
  */
 const CAP_WAIT_LIMIT = 75_000
 const CAP_RETRY_GAP = 3_000
+/**
+ * 冷却是「等一会儿」的错误，单轮最多等这么长：盖过网关 1 分钟窗口（65 秒 + 抖动）。
+ *
+ * 1.4.17 起冷却等待用空帧心跳保住宿主连接，等待时长与 90 秒空闲死线解耦 —— 这个
+ * 上限只用来挡住「根本等不完」的冷却（如积分耗尽的 30 分钟），不再是首 token 预算。
+ */
+const COOLDOWN_WAIT_STEP_MS = 70_000
+/**
+ * 一条请求累计能等多久冷却：持续限流时可以扛约 3 轮「等待 → 解冻重发 → 再撞」。
+ *
+ * 1.4.17 的第一版只等一轮（共用 75 秒轮换截止点），再撞时只能把已经发出去的 200
+ * 响应写成流内错误 —— 宿主把它当成功，不会重试，运行直接终止（issue #24 后续）。
+ * 现在预算够等多轮，插件自己把限流时段吸收成长等待；超过预算才交付错误。
+ */
+const COOLDOWN_WAIT_BUDGET_MS = 200_000
 /** 上游回「排队」拒绝后的首次退避，之后翻倍（5s → 10s → 20s → 30s）。 */
 const QUEUE_RETRY_GAP = 5_000
 /**
@@ -376,6 +398,9 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
   const LOCAL_SLOT_WAIT_MS = 30_000
   const localSlotWaitBudgetMs = options.localSlotWaitMs ?? LOCAL_SLOT_WAIT_MS
   const queueRetryGapMs = options.queueRetryGapMs ?? QUEUE_RETRY_GAP
+  const cooldownWaitStepMs = options.cooldownWaitStepMs ?? COOLDOWN_WAIT_STEP_MS
+  const cooldownWaitBudgetMs = options.cooldownWaitBudgetMs ?? COOLDOWN_WAIT_BUDGET_MS
+  const gatewayCooldownMs = options.gatewayCooldownMs ?? GATEWAY_COOLDOWN_MS
   // 账号池。空池起步，每次请求前用 store.ids() 对齐（新增/删除账号自动跟上）。
   const pool = options.pool ?? new CodeArtsAccountPool([])
   /**
@@ -555,6 +580,28 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
           return { prepared, result: { ok: false, kind, status: KIND_STATUS[kind], message: detail } }
         }
       }
+      // 真超窗（新旧文案都认，issue #27）：首帧就点名 prompt 超过了最大输入。
+      // 降 max_tokens 救不了输入超长，再重发只会把整段大 prompt 白撞三遍；直接按
+      // 本次 prompt 估算学习窗口上界并把原因说清楚。学习值仍取 prompt 估算而不是
+      // 文案里的标称上限 —— 标称值可能高于免费档实际可用窗口（issue #9），按实测
+      // 估算才拦得住下一次。
+      if (headText !== undefined && prepared.promptTokens > 0 && isContextOverflowText(headText)) {
+        reader.releaseLock()
+        await result.stream.cancel().catch(() => {})
+        const learned = learnContextWindow(prepared.model, prepared.promptTokens)
+        logger?.warn(
+          `dsh-codearts: ${prepared.model} 上游明确报超窗，按本次 prompt 估算 ${prepared.promptTokens} tokens 学习窗口上界 ${learned}`,
+        )
+        return {
+          prepared,
+          result: {
+            ok: false,
+            kind: 'client',
+            status: 400,
+            message: `${prepared.model}: 上下文放不下 —— 本次 prompt 估算约 ${prepared.promptTokens} tokens，已按此降低该模型的本地窗口上界。请压缩上下文（/compact）或新建会话；如果目录里的窗口值不准，可在设置里覆盖该模型的 contextWindow。`,
+          },
+        }
+      }
       // 只有「带 max_tokens、还有降档空间」的请求才值得重发：没有 max_tokens（或连
       // prompt 都估不出来）的请求，降 max_tokens 解决不了任何问题，只会白撞上游。
       // 已经在地板时多放一次机会进来 —— 那一次不是重发，而是把「其实装不下」说出来。
@@ -567,28 +614,9 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
       if (!shouldHeal) return { prepared, result, head }
       await result.stream.cancel().catch(() => {})
       if (degradeTokenCeiling(prepared.model) === 0) {
-        // max_tokens 已经到地板还被判参数非法。只有报错文案明确是超窗时才学
-        // 窗口上界：图片/附件把请求体撑到约 10 MB 也回同一个通用码（issue #18），
-        // 把字节问题记成 token 上界会让会话在本地被永久拦住。
-        const overflow = isContextOverflowText(headText ?? '')
-        if (overflow && prepared.promptTokens > 0) {
-          const learned = learnContextWindow(prepared.model, prepared.promptTokens)
-          logger?.warn(
-            `dsh-codearts: ${prepared.model} 上游明确报超窗，按本次 prompt 估算 ${prepared.promptTokens} tokens 学习窗口上界 ${learned}`,
-          )
-        }
-        if (overflow) {
-          const estimate = prepared.promptTokens > 0 ? `本次 prompt 估算约 ${prepared.promptTokens} tokens，` : ''
-          return {
-            prepared,
-            result: {
-              ok: false,
-              kind: 'client',
-              status: 400,
-              message: `${prepared.model}: 上下文放不下 —— ${estimate}max_tokens 已降到 ${MAX_TOKENS_FLOOR} 仍被上游判参数非法。请压缩上下文（/compact）或新建会话；如果目录里的窗口值不准，可在设置里覆盖该模型的 contextWindow。`,
-            },
-          }
-        }
+        // max_tokens 已经到地板还被判参数非法，且文案没有点名超窗（超窗在上面
+        // 已经先拦截并学习过）。图片/附件把请求体撑到约 10 MB 也回同一个通用码
+        // （issue #18）—— 不能把字节问题记成 token 上界，否则会话会被永久拦住。
         logger?.warn(
           `dsh-codearts: ${prepared.model} 在 max_tokens 地板仍被判参数非法，但文案不是超窗 —— 按请求体过大处理，不学习窗口上界`,
         )
@@ -734,16 +762,17 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     let lastStatus = 0
     let lastMessage = ''
 
-    // 轮换与下面的兜底排队共用这一个截止点。
-    const rotateDeadline = Date.now() + CAP_WAIT_LIMIT
+    // 轮换与下面的兜底排队共用这一个截止点。冷却等待结束后会重置它（等待已经把
+    // 原来的窗口用完，重发需要一份新的尝试预算）。
+    let rotateDeadline = Date.now() + CAP_WAIT_LIMIT
     const attempts = Math.min(Math.max(ids.length, ROTATE_MIN_ATTEMPTS), ROTATE_MAX_ATTEMPTS)
     /** 日志里区分并发请求；没开调试时不生成。 */
     const requestTag = debug === undefined ? '' : randomBytes(3).toString('hex')
 
     /**
-     * 两轮：第一轮按账号轮换；如果全被「本地槽位满」挡住，就等一个槽位空出来
-     * 再跑第二轮。以前这里直接落到「没有可用账号」的 429，并发派发（一次 5 个
-     * subagent）必然误伤（issue #8）。
+     * 多轮：每轮按账号轮换；全被「本地槽位满」挡住就等一个槽位空出来，全在冷却
+     * 就等最近一个解冻（issue #8、#22）。以前这里直接落到「没有可用账号」的 429，
+     * 并发派发（一次 5 个 subagent）必然误伤。
      */
     for (let round = 0; round < ROTATE_MAX_ROUNDS; round += 1) {
       tried.clear()
@@ -851,7 +880,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
           }
           if (result.kind === 'gate_rate') {
             // 网关 1 分钟窗口：冷却必须盖过窗口，否则解冻即再撞（issue #22 后续）。
-            pool.cooldown(id, GATEWAY_COOLDOWN_MS, result.message)
+            pool.cooldown(id, gatewayCooldownMs, result.message)
             break
           }
           if (result.kind === 'soft_rate') {
@@ -867,28 +896,43 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
         }
       }
 
-      if (lastKind !== undefined || controller.signal.aborted) break
+      if (controller.signal.aborted) break
+      if (lastKind !== undefined) {
+        // 网关/软限流是「过一会儿再来」的错误。如果这条请求已经等过冷却，说明是
+        // 「解冻重发又被撞」—— 继续等下一轮，而不是把已经发出去的 200 响应写成
+        // 流内错误：宿主会把它当成功、不再重试，运行直接终止（issue #24 后续）。
+        // 首击（还没等过）仍立刻报错交给宿主重试，重试进入后就会内联等待。
+        const absorbable = (lastKind === 'gate_rate' || lastKind === 'soft_rate')
+          && cooldownWaitedMs > 0
+          && cooldownWaitedMs < cooldownWaitBudgetMs
+        if (!absorbable) break
+        // 还有健康空闲号：换号重发比等冷却快。
+        if (pool.hasFreeSlot()) continue
+      }
       // 一个号都没选出来：先分辨是「全在冷却」还是「全都只是本地槽位满」。
       // 冷却的解冻时刻精确已知，内联等到那一刻再跑一轮 —— 立刻回 429 只会让宿主
       // 在冷却窗里按固定退避盲试，窗内每一次重试都注定失败（issue #22）。
-      // 积分冷却 30 分钟这类超预算的会落到下面的 break，照旧报剩余秒数。
+      // 积分冷却 30 分钟这类等不完的会落到下面的 break，照旧报剩余秒数。
       if (!pool.hasBusyWaitable()) {
         const thawAt = pool.earliestCooldownEnd()
-        const thawBudget = rotateDeadline - ATTEMPT_RESERVE_MS - Date.now()
-        if (thawAt === undefined || thawBudget <= 0) break
-        if (thawAt - Date.now() > thawBudget) break
+        const waitLeft = cooldownWaitBudgetMs - cooldownWaitedMs
+        const thawIn = thawAt === undefined ? 0 : thawAt - Date.now()
+        if (thawAt === undefined || waitLeft <= 0) break
+        if (thawIn > cooldownWaitStepMs || thawIn > waitLeft) break
         // 等待会吃掉宿主 90 秒空闲死线的预算：等 50 秒后，大上下文请求的首 token
         // 只剩约 40 秒，整单死于 idle timeout（issue #24）。先开流、每 20 秒发一个
         // 空 delta —— 宿主只认可解析的流事件，空帧把死线续上，首 token 拿回完整预算。
         const heartbeat = startHeartbeat(checked.model)
         streamStarted = true
         const coolingSince = Date.now()
-        debug?.(`cooldown wait start req=${requestTag} thawIn=${thawAt - coolingSince}ms`)
-        const thawed = await pool.waitForCooldownEnd(thawBudget, controller.signal)
+        debug?.(`cooldown wait start req=${requestTag} thawIn=${thawIn}ms waited=${cooldownWaitedMs}ms`)
+        const thawed = await pool.waitForCooldownEnd(thawIn, controller.signal)
         cooldownWaitedMs += Date.now() - coolingSince
         heartbeat.stop()
         debug?.(`cooldown wait ${thawed ? 'done' : 'timeout'} req=${requestTag} waited=${Date.now() - coolingSince}ms`)
         if (!thawed) break
+        // 等待把原来的轮换截止点用完了；给等待后的重发一份完整的尝试预算。
+        rotateDeadline = Date.now() + CAP_WAIT_LIMIT
         continue
       }
       // 全都只是本地槽位满：等一个槽位空出来再跑一轮；预算从共用截止点里扣，

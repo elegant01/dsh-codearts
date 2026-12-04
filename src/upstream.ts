@@ -174,14 +174,18 @@ export function isParamInvalidFrame(text: string): boolean {
 }
 
 /**
- * 上游的**真超窗**文案（`input token limit is 1048576`）。
+ * 上游的**真超窗**文案。
+ *
+ * 老版：`This model's input token limit is 1048576, please reduce the prompt length`；
+ * 新版（2026-12-03 实测）：`Bad request, Prompt length exceeds: the prompt length N
+ * must less than the maximum input length M`。两版并存匹配（issue #27）。
  *
  * `InferHub.001001005.400` 是通用「参数非法」，图片/附件把请求体撑到约 10 MB
  * 也会回它（issue #18）。两者共用错误码，只有超窗这一种才能拿来学窗口上界；
  * 把字节问题当 token 问题上限记下来会把会话永久锁死。
  */
 export function isContextOverflowText(text: string): boolean {
-  return /input token limit is\s*\d+/i.test(text)
+  return /input token limit is\s*\d+|maximum input length\s*\d+/i.test(text)
 }
 
 /**

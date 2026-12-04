@@ -347,18 +347,20 @@ describe('max_tokens 上限降档自愈', () => {
   })
 })
 
-// issue #9：目录标称 1M、免费档实际装不下。
-//  1) max_tokens 一档档降到地板仍被拒 ⇒ 必须说「上下文放不下」，而不是继续提 max_tokens；
+// issue #9 / #27：目录标称 1M、免费档实际装不下。
+//  1) 上游点名超窗（新旧文案都认）⇒ 首帧就学习并说「上下文放不下」，不再降档白撞；
 //  2) 同一模型下一次请求要在本地就拦下，不再白打上游；
 //  3) 用户在设置里的覆盖值要即时生效，不用等下一轮模型发现。
 describe('装不下时学到真实窗口并指向上下文', () => {
   const PARAM_INVALID = 'data: {"error_code":"InferHub.001001005.400","error_msg":"The request param is invalid, Please check it"}\n\n'
   // 真超窗：同一个错误码，但文案里点名了超窗上限（issue #18 的区分依据）。
   const OVERFLOW = 'data: {"error_code":"InferHub.001001005.400","error_msg":"This model\'s input token limit is 1048576, please reduce the prompt length"}\n\n'
+  // issue #27：2026-12-03 上游换成的新文案，两个老匹配器都不认。
+  const OVERFLOW_NEW = 'data: {"error_code":"InferHub.001001005.400","error_msg":"Bad request, Prompt length exceeds: the prompt length 1044851 must less than the maximum input length 1044480"}\n\n'
   const BIG = 'x'.repeat(400_000) // 非 CJK，估算 ≈ 10 万 tokens
   const ASK_BIG = { model: 'GLM-5.2', messages: [{ role: 'user', content: BIG }], stream: true, max_tokens: 65_536 }
 
-  it('max_tokens 到地板仍被拒：报错指向上下文，并学到上界', async () => {
+  it('首帧报超窗：直接指向上下文并学到上界，不再降档重发', async () => {
     const sent: number[] = []
     await startShim(
       body => {
@@ -368,10 +370,28 @@ describe('装不下时学到真实窗口并指向上下文', () => {
       [{ id: 'GLM-5.2', contextWindow: 1_048_576, maxTokens: 65_536 }],
     )
     const res = await postSse(port, bearer, ASK_BIG)
-    expect(sent).toEqual([65_536, 32_768, 16_384, 8_192])
+    // 超窗降 max_tokens 没有意义：只打一次上游，不再把整段大 prompt 重发三遍。
+    expect(sent).toEqual([65_536])
     expect(res.status).toBe(400)
     expect(res.text).toContain('上下文放不下')
-    expect(res.text).not.toContain('max_tokens 已降到下限')
+    const learned = learnedContextWindowFor('GLM-5.2')
+    expect(learned).toBeGreaterThan(90_000)
+    expect(learned).toBeLessThan(120_000)
+  })
+
+  it('新版超窗文案（Prompt length exceeds / maximum input length）同样学到上界', async () => {
+    const sent: number[] = []
+    await startShim(
+      body => {
+        sent.push((JSON.parse(body) as { max_tokens?: number }).max_tokens ?? 0)
+        return [OVERFLOW_NEW]
+      },
+      [{ id: 'GLM-5.2', contextWindow: 1_048_576, maxTokens: 65_536 }],
+    )
+    const res = await postSse(port, bearer, ASK_BIG)
+    expect(sent).toHaveLength(1)
+    expect(res.status).toBe(400)
+    expect(res.text).toContain('上下文放不下')
     const learned = learnedContextWindowFor('GLM-5.2')
     expect(learned).toBeGreaterThan(90_000)
     expect(learned).toBeLessThan(120_000)

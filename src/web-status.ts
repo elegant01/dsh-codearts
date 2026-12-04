@@ -75,6 +75,8 @@ export const CODEARTS_CONCURRENCY_PATH = '/api/codearts/concurrency'
 export const CODEARTS_TOKEN_PATH = '/api/codearts/token'
 export const CODEARTS_LOGIN_PATH = '/api/codearts/login'
 export const CODEARTS_LOGIN_STATUS_PATH = '/api/codearts/login/status'
+/** POST /api/codearts/login/callback?url=<sessionUrl> — 远程部署时粘贴回调地址（issue #26）。 */
+export const CODEARTS_LOGIN_CALLBACK_PATH = '/api/codearts/login/callback'
 /** 删除某个账号：DELETE /api/codearts/accounts?id=<accountId> */
 export const CODEARTS_ACCOUNTS_PATH = '/api/codearts/accounts'
 /** POST /api/codearts/claim — 领一次福利中心的每日签到积分（幂等由上游按天去重）。 */
@@ -1719,6 +1721,11 @@ export function registerCodeArtsStatusRoute(ctx: Context, deps: CodeArtsStatusRo
       path: CODEARTS_LOGIN_STATUS_PATH,
       handler: loginPollHandler(deps, activeLogins, recentLogins),
     })
+    const disposeLoginCallback = ctx.webServer.register({
+      kind: 'exact',
+      path: CODEARTS_LOGIN_CALLBACK_PATH,
+      handler: loginCallbackHandler(activeLogins),
+    })
     const disposeAccounts = ctx.webServer.register({
       kind: 'exact',
       path: CODEARTS_ACCOUNTS_PATH,
@@ -1774,6 +1781,7 @@ export function registerCodeArtsStatusRoute(ctx: Context, deps: CodeArtsStatusRo
       disposeToken()
       disposeLoginStart()
       disposeLoginStatus()
+      disposeLoginCallback()
       disposeAccounts()
       disposeClaim()
       disposeRefresh()
@@ -1906,5 +1914,53 @@ function loginPollHandler(
       return
     }
     json(res, 200, { status: 'idle' })
+  }
+}
+
+/**
+ * POST /api/codearts/login/callback?url=<sessionUrl> — 远程部署的登录兜底。
+ *
+ * 浏览器在另一台机器上时，华为 302 到的 `127.0.0.1:<port>` 是用户自己的电脑，
+ * 到不了服务器上的回调口（issue #26）。用户在浏览器地址栏复制完整回调地址，
+ * 这里解析出 code 交回该会话的等待队列，换 token 仍走原来的 PKCE 流程。
+ * `body: { callback: "http://127.0.0.1:xxxxx/oauth/callback?code=..." }`
+ */
+function loginCallbackHandler(active: Map<string, LoginSession>) {
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'method not allowed' })
+      return
+    }
+    if (!loopbackRequest(req)) {
+      json(res, 403, { error: 'request-not-trusted' })
+      return
+    }
+    const sessionUrl = new URL(req.url ?? '', 'http://localhost').searchParams.get('url') ?? ''
+    const session = active.get(sessionUrl)
+    if (session === undefined) {
+      json(res, 404, { error: 'login-session-not-found' })
+      return
+    }
+    const type = req.headers['content-type']
+    if (typeof type !== 'string' || !type.trim().toLowerCase().startsWith('application/json')) {
+      json(res, 415, { error: 'content-type must be application/json' })
+      return
+    }
+    try {
+      const body = JSON.parse(await readBody(req)) as { callback?: unknown }
+      const callback = typeof body.callback === 'string' ? body.callback.trim() : ''
+      if (callback === '') {
+        json(res, 400, { error: 'expected {"callback": string}' })
+        return
+      }
+      const verdict = session.submitCallbackUrl(callback)
+      if (!verdict.ok) {
+        json(res, 400, { error: verdict.error })
+        return
+      }
+      json(res, 200, { status: 'submitted' })
+    } catch (error: unknown) {
+      json(res, 400, { error: safeMessage(error) })
+    }
   }
 }

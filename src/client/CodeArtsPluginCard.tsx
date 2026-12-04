@@ -515,6 +515,57 @@ function ManualTokenForm({
   )
 }
 
+/**
+ * 远程部署的登录兜底（issue #26）：浏览器在另一台机器上时，华为回调落在用户
+ * 自己的 127.0.0.1，到不了服务器。浏览器地址栏里仍留着完整的回调地址 —— 粘贴
+ * 回来即可；code 一次性、PKCE verifier 只留在服务端，这一步没有额外风险。
+ */
+function CallbackPasteForm({ t, sessionUrl }: { t: Translate; sessionUrl: string }): React.ReactElement {
+  const [value, setValue] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<string | null>(null)
+  const submit = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault()
+    if (busy || value.trim() === '') return
+    setBusy(true)
+    setNote(null)
+    try {
+      const res = await fetch(`/api/codearts/login/callback?url=${encodeURIComponent(sessionUrl)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ callback: value.trim() }),
+      })
+      const data = (await res.json().catch(() => null)) as { error?: string } | null
+      if (!res.ok) throw new Error(data?.error ?? `HTTP ${res.status}`)
+      setNote(t('remoteCallbackSubmitted'))
+    } catch (err) {
+      setNote(t('remoteCallbackFailed', { message: err instanceof Error ? err.message : String(err) }))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <form onSubmit={(e) => void submit(e)}>
+      <p className={styles.hint}>{t('remoteCallbackHint')}</p>
+      <div className={styles.field}>
+        <label className={styles.fieldLabel} htmlFor="codearts-callback">{t('remoteCallbackLabel')}</label>
+        <Input
+          id="codearts-callback"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          placeholder={t('remoteCallbackPlaceholder')}
+        />
+      </div>
+      <div className={styles.actions}>
+        <Button variant="outline" size="sm" type="submit" disabled={busy || value.trim() === ''}>
+          {busy ? t('saving') : t('remoteCallbackSubmit')}
+        </Button>
+      </div>
+      {note !== null && <p className={styles.hint}>{note}</p>}
+    </form>
+  )
+}
+
 /** 一条用量条的数据：模型和账号共用同一套渲染。 */
 interface UsageBarRow {
   id: string
@@ -1984,6 +2035,11 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                     <a className={styles.link} href={loginUrl} target="_blank" rel="noreferrer">{loginUrl}</a>
                   </p>
                 )}
+                {loginUrl !== null && loginPending && (
+                  <div className={styles.manualForm}>
+                    <CallbackPasteForm key={loginUrl} t={t} sessionUrl={loginUrl} />
+                  </div>
+                )}
                 {manualOpen && (
                   <div className={styles.manualForm}>
                     <ManualTokenForm
@@ -2690,6 +2746,11 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                 {' '}
                 <a className={styles.link} href={loginUrl} target="_blank" rel="noreferrer">{loginUrl}</a>
               </p>
+            )}
+            {loginUrl !== null && loginPending && (
+              <div className={styles.manualForm}>
+                <CallbackPasteForm key={loginUrl} t={t} sessionUrl={loginUrl} />
+              </div>
             )}
             <details className={styles.manual}>
               <summary className={styles.manualSummary}>{t('manualToken')}</summary>
