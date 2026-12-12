@@ -3,6 +3,23 @@
 本文件记录本插件的重要改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.19] - 2026-12-13
+
+### 修复
+
+- **兼容 DSH 0.3.0 系列**：7 个宿主包的 peer 依赖上限从 `<0.3.0-0` 放宽到
+  `<0.4.0-0`。此前 DSH 升到 0.3.0-rc.1 后，组合期版本闸门会因 peer 不满足
+  直接拒绝加载本插件。已对照 `@deepseek-ai/dsh-llm`、`dsh-llm-pi-ai` 的
+  0.3.0-rc.1 类型确认所用 API（`PiAiAdapter`、`resolveRetryPolicy` 等）
+  全部保留，无需改代码。
+
+### 新增
+
+- **设置页显示插件版本号，并加了 GitHub Star 入口**：卡片标题旁显示当前安装的
+  版本（构建期从 package.json 注入，与 npm 发布的版本始终一致）；右上角「刷新」
+  旁新增跳转 [插件仓库](https://github.com/elegant01/dsh-codearts) 的链接，
+  顺带求一个 Star。
+
 ## [1.4.18] - 2026-12-04
 
 ### 修复

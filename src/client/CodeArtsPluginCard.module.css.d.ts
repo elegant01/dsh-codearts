@@ -59,6 +59,7 @@ declare const styles: {
   readonly "groupLabel": string
   readonly "headText": string
   readonly "header": string
+  readonly "headerAside": string
   readonly "heatAxis": string
   readonly "heatAxisSlot": string
   readonly "heatCell": string
@@ -86,6 +87,10 @@ declare const styles: {
   readonly "modelTokens": string
   readonly "modelTrack": string
   readonly "name": string
+  readonly "nameRow": string
+  readonly "repoLink": string
+  readonly "repoMark": string
+  readonly "repoStar": string
   readonly "section": string
   readonly "sectionHead": string
   readonly "sectionLabel": string
@@ -108,6 +113,7 @@ declare const styles: {
   readonly "usageTipName": string
   readonly "usageTipRow": string
   readonly "usageTipSep": string
+  readonly "version": string
   readonly "windowAnchor": string
   readonly "windowButton": string
   readonly "windowButtonOpen": string

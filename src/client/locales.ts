@@ -259,6 +259,8 @@ export interface CodeArtsSettingsKey {
   claimFailed: string
   panelBack: string
   panelDesc: string
+  /** 卡片右上角跳 GitHub 仓库、顺带求 Star 的胶囊链接文案（GitHub 图标已单独画）。 */
+  repoStar: string
   [key: string]: string
 }
 
@@ -269,6 +271,7 @@ export const zh: CodeArtsSettingsKey = {
   tabModels: '模型 · {n}/{total}',
   tabUsage: '用量',
   cardTitle: 'DSH CodeArts Connect',
+  repoStar: '点个 Star',
   statusSignedIn: '已登录',
   statusSignedOut: '未登录',
   statusExpired: '凭证已过期',
@@ -505,6 +508,7 @@ export const en: CodeArtsSettingsKey = {
   tabModels: 'Models · {n}/{total}',
   tabUsage: 'Usage',
   cardTitle: 'DSH CodeArts Connect',
+  repoStar: 'Star',
   statusSignedIn: 'Signed in',
   statusSignedOut: 'Not signed in',
   statusExpired: 'Credential expired',

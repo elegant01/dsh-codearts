@@ -9,6 +9,7 @@ import type {
   CodeArtsWelfareState,
 } from '../web-status.ts'
 import { stripModelSuffixes } from '../catalog.ts'
+import { CODEARTS_VERSION } from '../version.ts'
 import { setSettingsEntryWanted, setSidebarPanelWanted } from './panel-switch.ts'
 import { dockSnapshot, publishDock, subscribeDock } from './dock-store.ts'
 import { concurrencySnapshot, publishConcurrency, subscribeConcurrency } from './concurrency-store.ts'
@@ -86,6 +87,9 @@ function modelName(choice: ModelChoice): string {
 /** 官方用量明细页。 */
 const OFFICIAL_USAGE_URL = 'https://codearts.huaweicloud.com/portal/settings/personal-usage'
 
+/** 插件仓库：卡片上唯一值得跳出去的外链，顺带求一个 Star。 */
+const GITHUB_REPO_URL = 'https://github.com/elegant01/dsh-codearts'
+
 /** token 数按人类习惯缩写：12345 -> 12.3k。 */
 function formatTokens(value: number): string {
   if (!Number.isFinite(value)) return '0'
@@ -96,6 +100,40 @@ function formatTokens(value: number): string {
 
 function formatCount(value: number): string {
   return Number.isFinite(value) ? String(Math.round(value)) : '0'
+}
+
+/** GitHub 胶囊里的猫标；描边跟随文字颜色。 */
+function GitHubGlyph(): React.ReactElement {
+  return (
+    <svg className={styles.repoMark} viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+      <path
+        d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M9 18c-4.51 2-5-2-7-2"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+/** 实心五角星：平时跟文字一个灰阶，悬停整枚胶囊时变金色。 */
+function StarGlyph(): React.ReactElement {
+  return (
+    <svg className={styles.repoStar} viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <path
+        d="M12 2.6l2.95 5.98 6.6.96-4.78 4.66 1.13 6.57L12 17.67l-5.9 3.1 1.13-6.57L2.45 9.54l6.6-.96L12 2.6z"
+        fill="currentColor"
+      />
+    </svg>
+  )
 }
 
 
@@ -1962,7 +2000,10 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
     <div className={styles.card}>
       <div className={styles.header}>
         <div className={styles.headText}>
-          <span className={styles.name}>{t('cardTitle')}</span>
+          <span className={styles.nameRow}>
+            <span className={styles.name}>{t('cardTitle')}</span>
+            <span className={styles.version}>v{CODEARTS_VERSION}</span>
+          </span>
           <span className={styles.statusLine}>
             <StateDot state={dotState} />
             {statusText}
@@ -1970,9 +2011,22 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
           {meta !== '' && <span className={styles.meta}>{meta}</span>}
           {descText !== null && <span className={styles.desc}>{descText}</span>}
         </div>
-        <Button variant="outline" size="sm" disabled={busy || loading} onClick={() => void refresh()}>
-          {t('refresh')}
-        </Button>
+        <div className={styles.headerAside}>
+          <a
+            className={styles.repoLink}
+            href={GITHUB_REPO_URL}
+            target="_blank"
+            rel="noreferrer"
+            title={GITHUB_REPO_URL}
+          >
+            <GitHubGlyph />
+            {t('repoStar')}
+            <StarGlyph />
+          </a>
+          <Button variant="outline" size="sm" disabled={busy || loading} onClick={() => void refresh()}>
+            {t('refresh')}
+          </Button>
+        </div>
       </div>
 
       <div className={styles.body}>

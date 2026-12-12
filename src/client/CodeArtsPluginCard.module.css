@@ -44,6 +44,72 @@
   line-height: 22px;
 }
 
+/* 标题 + 版本号同一行，窄列时版本号自己换行，别把标题挤断。 */
+.nameRow {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.version {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.headerAside {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+/* 胶囊链接：GitHub 猫标 + 文案 + 星形，悬停时星星变金色。 */
+.repoLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.repoLink:hover {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-label-tertiary);
+  background: var(--dsw-alias-interactive-bg-hover);
+  text-decoration: none;
+}
+
+.repoMark {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.repoStar {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  transition: color 120ms ease;
+}
+
+.repoLink:hover .repoStar {
+  /* GitHub 的金色 Star；不用主题告警色，那套是橙红系。 */
+  color: #e3b341;
+}
+
 .desc {
   color: var(--dsw-alias-label-tertiary);
   font-size: 13px;

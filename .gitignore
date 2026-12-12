@@ -24,6 +24,7 @@ coverage/
 .hunt-*
 .credit-grab-*
 .probe/
+.preview/
 scripts/*-probe.*
 scripts/credit-*.mjs
 客服SOP*.md
