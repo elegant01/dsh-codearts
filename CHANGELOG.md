@@ -3,6 +3,17 @@
 本文件记录本插件的重要改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 修复
+
+- **重启后 CodeArts 分组从模型选择器消失**（#28）：动态发现完成后只打日志、不发
+  `llm/models-updated`，而浏览器在启动瞬间（目录还空）拉到的那份模型目录会被前端
+  缓存住 —— `doctor` 显示 provider 已注册、目录 9 个模型，模型选择器里却始终没有
+  CodeArts，直到去设置里保存一次触发 `settings/document-updated` 才恢复。现在发现
+  把目录交上去后按签名判断内容是否真的变了，变了就广播 `llm/models-updated(codearts)`；
+  卡片上的「刷新模型列表」同样广播。每小时一轮内容没变时不打扰前端。
+
 ## [1.4.20] - 2026-12-13
 
 ### 新增

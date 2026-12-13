@@ -3,6 +3,7 @@ import {
   backfillParams,
   benefitBlockedModels,
   carryKnownWindows,
+  catalogSignature,
   clearBenefitBlocked,
   clearModelUnavailable,
   CodeArtsCatalog,
@@ -113,6 +114,34 @@ describe('mergeModelLists', () => {
 
 // issue #12：某一路瞬时失败时，同一模型会由别的路「成功但不完整」地返回，
 // 兜底 32768 把上一轮确认过的好窗口抹掉，且一直错到下一轮完整发现。
+// issue #28：发现完成后按签名决定要不要广播 `llm/models-updated`。签名必须
+// 「内容变了才变」，否则每小时一轮发现会把前端目录白刷；但空目录 → 有货必须
+// 算变化，否则重启后的空目录缓存就再也唤不醒。
+describe('catalogSignature', () => {
+  it('is stable for the same catalog and differs once a row appears', () => {
+    const rows = [model('GLM-5.2', { contextWindow: 128_000, maxTokens: 8_000 })].map(row => ({ ...row }))
+    expect(catalogSignature([])).toBe(catalogSignature([]))
+    expect(catalogSignature(rows)).toBe(catalogSignature(rows.map(row => ({ ...row }))))
+    expect(catalogSignature(rows)).not.toBe(catalogSignature([]))
+  })
+
+  it('tracks every field the picker or the request depends on', () => {
+    const base = model('GLM-5.2', { contextWindow: 128_000, maxTokens: 8_000 })
+    const variants: CodeArtsModelInfo[] = [
+      { ...base, name: 'GLM 5.2' },
+      { ...base, contextWindow: 202_752 },
+      { ...base, contextWindowKnown: true },
+      { ...base, maxTokens: 65_536 },
+      { ...base, supportsImages: true },
+      { ...base, ratio: '0.18x' },
+      { ...base, benefit: true },
+      { ...base, thinking: { strengths: ['high', 'max'], default: 'high' } },
+    ]
+    const signatures = new Set([catalogSignature([base]), ...variants.map(row => catalogSignature([row]))])
+    expect(signatures.size).toBe(variants.length + 1)
+  })
+})
+
 describe('carryKnownWindows', () => {
   it('keeps the last known-good window when this round lost it', () => {
     const previous = [model('Custom-1M', { contextWindow: 1_016_000, contextWindowKnown: true, maxTokens: 65_536 })]

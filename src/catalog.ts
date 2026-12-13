@@ -153,6 +153,29 @@ export function stripModelSuffixes(name: string): string {
     .trim()
 }
 
+/**
+ * 目录的稳定签名：判断「本轮发现是否真的改变了对外目录」（issue #28）。
+ *
+ * 宿主的模型选择器只有在收到 `llm/models-updated(provider)` 时才重算目录；发现
+ * 循环每小时跑一次，内容没变就没必要让前端重新拉。只取会影响选择器与请求参数的
+ * 字段（顺序已由 `mergeModelLists` 排好），窗口的「可信」标记也算 —— 它决定
+ * 卡片展示的是上游规格还是兜底值。
+ */
+export function catalogSignature(models: readonly CodeArtsModelInfo[]): string {
+  return JSON.stringify(models.map(model => [
+    model.id,
+    model.name,
+    model.contextWindow,
+    model.contextWindowKnown === true,
+    model.maxTokens,
+    model.supportsImages,
+    model.ratio ?? '',
+    model.benefit === true,
+    model.thinking?.strengths.join(',') ?? '',
+    model.thinking?.default ?? '',
+  ]))
+}
+
 /** Mutable catalog shared by the shim's `/v1/models` and the adapter. */
 export class CodeArtsCatalog {
   /** 空目录起步：没发现过就是没有模型，不拿历史名单冒充。 */

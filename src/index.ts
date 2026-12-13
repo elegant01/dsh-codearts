@@ -32,6 +32,7 @@ import type { CredentialKey } from '@deepseek-ai/dsh-credentials/types'
 import { CodeArtsAccountStore, codeartsAccountsPath, codeartsDebugLogPath, codeartsRefreshLogPath } from './auth.ts'
 import { CodeArtsAccountPool, DEFAULT_MAX_CONCURRENT } from './account-pool.ts'
 import {
+  catalogSignature,
   CodeArtsCatalog,
   filterEnabledModels,
   isBenefitModel,
@@ -321,6 +322,24 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
   let concurrencyCapsNow = concurrencyCaps(config.maxConcurrentOverrides)
   pool.setAccountCaps(concurrencyCapsNow)
   const catalog = new CodeArtsCatalog()
+  /**
+   * 上一次广播给宿主的前端目录签名（issue #28）。
+   *
+   * 浏览器的模型目录是进程内缓存，只有 `llm/models-updated` / `settings/document-updated`
+   * 等少数事件会让它重算；启动时浏览器抢在首轮发现之前拉目录，拿到的空目录会被缓存
+   * 到下一次设置写入。发现完成后必须主动广播，否则「`doctor` 一切正常、模型选择器里
+   * 却没有 CodeArts」会一直挂到用户去设置里保存一次。
+   *
+   * 签名从空串起步：重启后首轮发现只要拿到非空目录就一定会广播一次，与目录是否
+   * 和上个进程相同无关。老宿主没有这个事件（cordis 按名字派发），emit 无害。
+   */
+  let announcedCatalog = ''
+  const announceCatalog = (): void => {
+    const signature = catalogSignature(catalog.current())
+    if (signature === announcedCatalog) return
+    announcedCatalog = signature
+    ctx.emit('llm/models-updated', CODEARTS_PROVIDER)
+  }
   // 用量账本：记本机经插件发出的请求（账号总额度见 credits.ts，这里只记本机）。
   const usage = new CodeArtsUsageTracker({ path: codeartsUsagePath() })
   // 上游排队位置：shim 在等开流时 start/stop，底部积分条轮询 /queue 读快照。
@@ -799,6 +818,8 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     },
     refreshModels: async () => {
       const outcome = await refreshCatalog(store, catalog, AbortSignal.timeout(MANUAL_REFRESH_MS), current().contextWindowOverrides)
+      // 卡片上的手动刷新同样要通知宿主（issue #28）：模型选择器不会自己重拉。
+      announceCatalog()
       const models = catalog.current()
       return {
         models: models.length,
@@ -901,6 +922,8 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     try {
       const outcome = await refreshCatalog(store, catalog, signal, current().contextWindowOverrides)
       if (outcome === undefined || stopped) return
+      // 目录真的变了才广播（issue #28）：失败的一轮保留旧目录、签名不变，不打扰前端。
+      announceCatalog()
       if (outcome.anySucceeded) {
         const free = outcome.models.filter(model => model.benefit === true).length
         ctx.logger.debug(
