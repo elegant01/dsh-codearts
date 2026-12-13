@@ -3,6 +3,29 @@
 本文件记录本插件的重要改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.20] - 2026-12-13
+
+### 新增
+
+- **会话状态面板接入 CodeArts 分节**（0.3.0 新槽位
+  `conversation.session.panel.section`）：会话右侧状态面板里新增一节，按账号列出
+  剩余积分、标出登录状态，并在上游排队时显示「排队中 · 第 N 位（共 L）」。
+  没有账号也没有排队时分节自动收起，不占位置。
+- **输入框行内提示**（`conversation.input.placeholder`）：CodeArts 未登录、登录
+  过期或正在排队时，空输入框的占位文案会直接说明（「输入消息（CodeArts 尚未
+  登录）」等）；切到别的 provider 不下场，宿主默认文案照旧。
+- **用户消息操作行的排队标识**（`conversation.chat.user-actions`）：真正在上游
+  排队时，用户消息操作行多一枚「CodeArts 排队第 N 位」按钮，点开直达设置里的
+  CodeArts 页看各账号明细；没排队时不出现。
+- **宿主授权流（0.3.0 `ctx.authorization`）**：把「登录 CodeArts」注册成宿主可
+  直接发起的授权流，通知与提问都走宿主界面。远程部署时浏览器回调打不开本机
+  端口，流程会在通知里附上授权地址，并把「粘贴回调地址」作为提问交给用户；
+  本机回调先到则自动撤掉提问，两种路径共用同一套 PKCE 换 token。
+- **图片预算改走宿主新接口**（0.3.0 `imageRequestTarget` /
+  `imageRequestPricing`）：适配器基类按插件声明的 6 MiB 请求预算、4 分辨率除数
+  与 1 MiB 单图上限计算裁切目标与视觉 token 估算，超预算时由宿主换成占位文本；
+  0.2.x 宿主行为不变。
+
 ## [1.4.19] - 2026-12-13
 
 ### 修复

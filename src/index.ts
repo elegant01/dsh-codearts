@@ -26,6 +26,9 @@ import { appendFileSync, statSync, writeFileSync } from 'node:fs'
 import z from '@deepseek-ai/schemastery'
 import type { SettingsNamespace } from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import type {} from '@deepseek-ai/dsh-authorization'
+import type {} from '@deepseek-ai/dsh-credentials'
+import type { CredentialKey } from '@deepseek-ai/dsh-credentials/types'
 import { CodeArtsAccountStore, codeartsAccountsPath, codeartsDebugLogPath, codeartsRefreshLogPath } from './auth.ts'
 import { CodeArtsAccountPool, DEFAULT_MAX_CONCURRENT } from './account-pool.ts'
 import {
@@ -43,7 +46,7 @@ import { CodeArtsCreditCache } from './credits.ts'
 import { createCodeArtsAdapter, CODEARTS_PROVIDER } from './adapter.ts'
 import { probePiAiCompat } from './pi-ai-compat.ts'
 import { createCodeArtsShim, recentRequestShapes, recentUsageShapes } from './shim.ts'
-import { registerCodeArtsStatusRoute, summarizeClaims } from './web-status.ts'
+import { registerCodeArtsStatusRoute, runInteractiveLogin, summarizeClaims } from './web-status.ts'
 import type {
   CodeArtsAccountCredits,
   CodeArtsClaimAccountResult,
@@ -804,6 +807,43 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       }
     },
   }))
+
+  /**
+   * 0.3.0 的插件授权 seam：把「登录 CodeArts」注册成宿主界面可以发起、
+   * 带通知与提问的授权流。老宿主没有 `authorization` 服务，`inject` 的回调
+   * 不会执行，卡片里的登录按钮照常工作。
+   *
+   * 真正的令牌仍然写进插件自己的账号库（多账号、轮换、保活都建立在它上面）；
+   * 这里额外提交一条不含秘密的 grant 标记 —— seam 要求在**本次尝试内**观察到
+   * 对该键的提交，否则会把「流程跑完了」判成 NOT_COMMITTED。
+   */
+  ctx.inject(['authorization', 'credentials'], authCtx => {
+    authCtx.effect(() => authCtx.authorization.registerFlow({
+      key: 'dsh-codearts/account' as CredentialKey,
+      label: 'CodeArts',
+      methods: [{ id: 'oauth', label: '浏览器登录（支持远程粘贴回调）' }],
+      async run(session) {
+        const outcome = await runInteractiveLogin({
+          store,
+          reviveAccount: id => pool.revive(id),
+          signal: session.signal,
+          notify: notice => session.notify(notice),
+          prompt: question => session.prompt(question),
+        })
+        await session.commit({
+          kind: 'grant',
+          payload: { accountId: outcome.id, signedInAt: new Date().toISOString() },
+        })
+        session.notify({
+          message: outcome.replaced
+            ? '账号已重新登录。'
+            : outcome.conflict
+              ? '登录的是另一个账号，已作为新账号添加。'
+              : '账号已添加。',
+        })
+      },
+    }), 'dsh-codearts: authorization flow')
+  })
 
   // The settings section keeps the enabled-model allowlist live. On hosts with
   // a settings provider it contributes the section; without one the plugin

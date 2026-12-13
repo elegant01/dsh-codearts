@@ -211,6 +211,24 @@ export interface CodeArtsSettingsKey {
   dockProvider: string
   dockModel: string
   dockNoModel: string
+  /** 会话状态面板里 CodeArts 分节的标题。 */
+  panelSectionLabel: string
+  /** 面板里排队中的一行：{position} 当前位、{length} 队列长度。 */
+  panelQueue: string
+  /** 面板里账号行的积分：{n} 已格式化。 */
+  panelCredits: string
+  /** 积分没拉到时的占位。 */
+  panelCreditsUnknown: string
+  panelSignedOut: string
+  panelExpired: string
+  /** 输入框空白时的行内提示（必须点出「输入消息」）。 */
+  placeholderSignedOut: string
+  placeholderExpired: string
+  /** {position} 排队位次。 */
+  placeholderQueued: string
+  /** 用户消息操作行里的排队标识与悬浮说明。 */
+  userActionQueue: string
+  userActionQueueTitle: string
   tabDisplay: string
   displayTitle: string
   displayHint: string
@@ -452,6 +470,17 @@ export const zh: CodeArtsSettingsKey = {
   dockProvider: 'Provider {provider}',
   dockModel: 'Model {model}',
   dockNoModel: '未选择模型',
+  panelSectionLabel: 'CodeArts',
+  panelQueue: '排队中 · 第 {position} 位（共 {length}）',
+  panelCredits: '积分 {n}',
+  panelCreditsUnknown: '积分 —',
+  panelSignedOut: '未登录',
+  panelExpired: '登录已过期',
+  placeholderSignedOut: '输入消息（CodeArts 尚未登录）',
+  placeholderExpired: '输入消息（CodeArts 登录已过期）',
+  placeholderQueued: '输入消息（CodeArts 排队第 {position} 位）',
+  userActionQueue: 'CodeArts 排队第 {position} 位',
+  userActionQueueTitle: '点击查看 CodeArts 各账号剩余积分',
   tabDisplay: '显示',
   displayTitle: '输入框两侧显示',
   displayHint: '这几项只管输入框上下那两行显示什么，不影响任何请求。`Provider CodeArts` 是插件的身份标识，一直显示，不受开关控制；「显示模型与倍率」只收掉它右边那段（模型名、倍率、排队）。底部那条每 60 秒读一次设置，所以关掉最多要等一分钟才见效。',
@@ -689,6 +718,17 @@ export const en: CodeArtsSettingsKey = {
   dockProvider: 'Provider {provider}',
   dockModel: 'Model {model}',
   dockNoModel: 'No model selected',
+  panelSectionLabel: 'CodeArts',
+  panelQueue: 'Queued · position {position} of {length}',
+  panelCredits: 'Credits {n}',
+  panelCreditsUnknown: 'Credits —',
+  panelSignedOut: 'Not signed in',
+  panelExpired: 'Sign-in expired',
+  placeholderSignedOut: 'Message (CodeArts is not signed in)',
+  placeholderExpired: 'Message (CodeArts sign-in expired)',
+  placeholderQueued: 'Message (CodeArts queued at position {position})',
+  userActionQueue: 'CodeArts queued at {position}',
+  userActionQueueTitle: 'View remaining credits for each CodeArts account',
   tabDisplay: 'Display',
   displayTitle: 'Around the chat input box',
   displayHint: 'These only change what the two lines around the input box show; nothing here touches a request. "Provider CodeArts" identifies the plugin and always shows. "Model and rate" hides only the part to its right (model name, rate, queue). The bar re-reads settings every 60 seconds, so a change can take up to a minute.',

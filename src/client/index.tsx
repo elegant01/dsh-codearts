@@ -6,9 +6,15 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session-panel/client'
+import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import { CodeArtsPluginCard } from './CodeArtsPluginCard.tsx'
 import type { CodeArtsPluginCardInjected } from './CodeArtsPluginCard.tsx'
 import { CodeArtsCreditDock } from './CodeArtsCreditDock.tsx'
+import { CodeArtsSessionSection } from './CodeArtsSessionSection.tsx'
+import { CodeArtsComposerHint, pickComposerHint } from './CodeArtsComposerHint.tsx'
+import { CodeArtsQueueAction } from './CodeArtsQueueAction.tsx'
+import { startLive } from './live-store.ts'
 import { CodeArtsPanelIcon, CodeArtsPanelPage } from './CodeArtsPanel.tsx'
 import { setSettingsEntryWanted, setSidebarPanelWanted, sidebarPanelWanted, settingsEntryWanted, subscribeSettingsEntryWanted, subscribeSidebarPanelWanted } from './panel-switch.ts'
 import { dockSnapshot, subscribeDock } from './dock-store.ts'
@@ -311,6 +317,86 @@ export function apply(ctx: ClientContext): void {
         // 老后端没这条路由：保持两个缺省。
       }
     })()
+    /**
+     * 0.3.0 开放的三个新槽位。宿主声明槽位之后回调才会执行，所以老宿主（没有
+     * 这些槽位）只是静默跳过，插件其余界面不受影响；每个回调自带 try/catch，
+     * 单个槽位不可用不会变成首屏渲染错误。
+     */
+    const liveSlots: Array<() => void> = []
+
+    // 会话状态面板的 CodeArts 分节：账号 / 积分 / 排队。
+    try {
+      liveSlots.push(ctx.slots.inject('conversation.session.panel.section', () => {
+        try {
+          return ctx.slots.register({
+            name: 'conversation.session.panel.section',
+            id: PANEL_ID,
+            order: 210,
+            label: () => t('panelSectionLabel'),
+            locale: namespace,
+            inject: () => ({ t }),
+          }, CodeArtsSessionSection)
+        } catch (error: unknown) {
+          console.error('[dsh-codearts] session panel section unavailable:', error)
+          return () => {}
+        }
+      }))
+    } catch (error: unknown) {
+      console.error('[dsh-codearts] session panel slot unavailable:', error)
+    }
+
+    // 输入框空白时的行内提示：未登录 / 登录过期 / 上游排队。
+    try {
+      liveSlots.push(ctx.slots.inject('conversation.input.placeholder', () => {
+        try {
+          return ctx.slots.register({
+            name: 'conversation.input.placeholder',
+            select: () => pickComposerHint(t),
+            locale: namespace,
+            inject: () => ({ t }),
+          }, CodeArtsComposerHint)
+        } catch (error: unknown) {
+          console.error('[dsh-codearts] composer placeholder unavailable:', error)
+          return () => {}
+        }
+      }))
+    } catch (error: unknown) {
+      console.error('[dsh-codearts] composer placeholder slot unavailable:', error)
+    }
+
+    // 用户消息操作行里的排队标识：只在真有排队时出现。
+    try {
+      liveSlots.push(ctx.slots.inject('conversation.chat.user-actions', () => {
+        try {
+          return ctx.slots.register({
+            name: 'conversation.chat.user-actions',
+            id: 'codearts-queue',
+            order: 30,
+            locale: namespace,
+            inject: () => ({ t, onOpenSettings: openSettings }),
+          }, CodeArtsQueueAction)
+        } catch (error: unknown) {
+          console.error('[dsh-codearts] user message actions unavailable:', error)
+          return () => {}
+        }
+      }))
+    } catch (error: unknown) {
+      console.error('[dsh-codearts] user message actions slot unavailable:', error)
+    }
+
+    // 共享轮询：状态 60s、排队 5s。三个新槽位与积分条读同一份数据。
+    ctx.effect(() => startLive(), 'dsh-codearts: live status polling')
+
+    ctx.effect(() => () => {
+      for (const dispose of liveSlots.splice(0)) {
+        try {
+          dispose()
+        } catch (error: unknown) {
+          console.error('[dsh-codearts] failed to release live slot:', error)
+        }
+      }
+    }, 'dsh-codearts: live slots')
+
   } catch (error: unknown) {
     console.error('[dsh-codearts] client card failed to load (host provider unaffected):', error)
   }

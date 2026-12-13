@@ -674,7 +674,7 @@ async function probeIdentity(token: OAuthToken): Promise<CallerIdentity | null> 
 }
 
 /** 一次登录落库的结果：`replaced` 表示凭证写回指定账号，`conflict` 表示登错了号。 */
-interface LoginSettlement {
+export interface LoginSettlement {
   /** 落库后的账号 id（可能因并入稳定身份键而与目标 id 不同）。 */
   id: string
   replaced: boolean
@@ -734,6 +734,103 @@ async function settleLogin(
   deps.reviveAccount?.(id)
   if (identity !== null && identity.userId !== id) deps.reviveAccount?.(identity.userId)
   return { id: identity?.userId ?? id, replaced: false, conflict: target !== undefined }
+}
+
+/**
+ * 0.3.0 `ctx.authorization.registerFlow` 复用的一整段交互登录。
+ *
+ * 与卡片按钮走同一条 `startLogin()`：本机回调口收 code，PKCE verifier 只留在
+ * 本进程。差别只在「人怎么把回调交回来」：
+ *
+ * - 本机浏览器：华为 302 直接落到 127.0.0.1 的回调口，流程自动结束；
+ * - 远程部署（issue #26）：浏览器在另一台机器上，`127.0.0.1` 到不了服务端，
+ *   宿主授权界面把回调地址的问题交给用户粘贴，这里解析 code 交回等待队列。
+ *
+ * 粘贴问题与浏览器回调是**竞速**关系：回调先到就 abort 掉问题（界面据此撤掉
+ * 输入框），不把「问题没人回答」当成登录失败。界面不支持提问（prompt 直接
+ * 拒绝）时也只是不再追问，仍然继续等本机回调。
+ *
+ * @param options - 账号存储、复活回调、交互回调与取消信号。
+ * @returns 落库结果，与卡片轮询读到的同类。
+ */
+export interface InteractiveLoginOptions {
+  store: CodeArtsAccountStore
+  reviveAccount?: (id: string) => void
+  /** 「重新登录这个账号」时给目标 id；省略＝添加账号。 */
+  targetId?: string
+  signal: AbortSignal
+  notify: (notice: { message: string; url?: string; code?: string }) => void
+  prompt: (prompt: {
+    kind: 'text'
+    message: string
+    placeholder?: string
+    signal?: AbortSignal
+  }) => Promise<string>
+}
+
+/** 登录等待上限：与卡片链路的 5 分钟一致，超时就别让授权键永远占着。 */
+const INTERACTIVE_LOGIN_TIMEOUT_MS = 5 * 60 * 1000
+
+export async function runInteractiveLogin(options: InteractiveLoginOptions): Promise<LoginSettlement> {
+  const session = await startLogin()
+  const paste = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const abortSession = (): void => session.close()
+  options.signal.addEventListener('abort', abortSession, { once: true })
+  try {
+    if (options.signal.aborted) throw new Error('登录已取消')
+    options.notify({
+      message: '在浏览器完成 CodeArts 登录。远程部署时浏览器打不开本机回调端口，请把地址栏里的完整回调地址粘贴回来。',
+      url: session.url,
+    })
+    const aborted = new Promise<never>((_, reject) => {
+      options.signal.addEventListener('abort', () => reject(new Error('登录已取消')), { once: true })
+    })
+    const token = await Promise.race([
+      new Promise<OAuthToken>((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('登录超时（5 分钟），请重新发起登录')), INTERACTIVE_LOGIN_TIMEOUT_MS)
+        timer.unref?.()
+        session.promise.then(resolve, reject)
+        void (async () => {
+          for (;;) {
+            let answer: string
+            try {
+              answer = await options.prompt({
+                kind: 'text',
+                message: '如浏览器回调打不开本机端口：把地址栏里的完整回调地址粘贴到这里',
+                placeholder: 'http://127.0.0.1:<端口>/oauth/callback?code=...',
+                signal: paste.signal,
+              })
+            } catch {
+              // 界面撤掉/用户关掉了这个问题：不追问，继续等本机回调。
+              return
+            }
+            if (paste.signal.aborted) return
+            const verdict = session.submitCallbackUrl(answer)
+            if (!verdict.ok) {
+              options.notify({ message: `回调地址不可用：${verdict.error}` })
+              continue
+            }
+            return
+          }
+        })()
+      }),
+      aborted,
+    ])
+    // 浏览器回调先到（或在 remote 下已提交）：把还挂着的粘贴问题撤掉。
+    paste.abort()
+    options.notify({ message: '授权成功，正在写入账号…' })
+    return await settleLogin(
+      { store: options.store, reviveAccount: options.reviveAccount } as CodeArtsStatusRouteOptions,
+      token,
+      options.targetId,
+    )
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    paste.abort()
+    options.signal.removeEventListener('abort', abortSession)
+    session.close()
+  }
 }
 
 /** 账号还能用吗（没被标 stale、也没过期）。 */

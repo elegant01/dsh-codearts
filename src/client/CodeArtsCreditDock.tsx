@@ -27,6 +27,7 @@ import type { UsageTotals } from '../usage.ts'
 import { stripModelSuffixes } from '../catalog.ts'
 import { buildDockLine, DOCK_SEGMENT_SEPARATOR } from './dock-line.ts'
 import { dockSnapshot, publishDock, subscribeDock } from './dock-store.ts'
+import { setLiveActiveProvider } from './live-store.ts'
 import {
   ensureSuppressStyle,
   markForeignDockEntries,
@@ -238,6 +239,11 @@ function placeAbove(rect: DOMRect): boolean {
 export function CodeArtsCreditDock({ useProjection, t, zone = 'dock', onOpenSettings }: CodeArtsCreditDockProps): ReactElement | null {
   const selection = readSelection(useProjection)
   const active = isCodeArts(selection)
+  // 把「当前选中的是不是 CodeArts」告诉共享轮询：输入框提示、会话面板分节、
+  // 用户消息上的排队标识都只在 CodeArts 生效，别的 provider 下不能抢镜。
+  useEffect(() => {
+    setLiveActiveProvider(active)
+  }, [active])
   const [remain, setRemain] = useState<number | null>(null)
   const [rows, setRows] = useState<CreditRow[]>([])
   /**

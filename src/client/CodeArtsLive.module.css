@@ -1,0 +1,55 @@
+/*
+ * 会话状态面板分节、输入框行内提示、用户消息排队标识共用的样式。
+ * 只使用宿主主题里真实存在的 --dsw-alias-* / --dsw-radius-* 令牌。
+ */
+
+.rows {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 与宿主会话面板的行同高同字号（13px / 28px），读起来是一张表。 */
+.row {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meta {
+  margin-left: auto;
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 用户消息操作行里的排队按钮：小号、描边，点开各账号积分明细。 */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.chip:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
