@@ -10,6 +10,16 @@ Brings Huawei Cloud CodeArts into DeepSeek Harness (DSH), so the models CodeArts
 - **Account sign-in**: click “Sign in with Huawei Cloud” once in the settings card; the
   browser finishes authorization and the credential is stored automatically — no keys to
   copy by hand.
+- **AK/SK sign-in (UI input)**: enter a Huawei Cloud AK/SK (optional temporary Security
+  Token and label) in the card; it is stored locally with 0600 permissions. It is mutually
+  exclusive with OAuth and **OAuth takes priority** — while any OAuth account exists only
+  OAuth is used; once all OAuth accounts are removed, AK/SK becomes active. Environment
+  variables and shell profiles are not read.
+- **Anthropic Messages compatibility**: the internal loopback shim also serves
+  `POST /anthropic/v1/messages` (streaming and non-streaming) and the pi-ai adapter defaults
+  to `anthropic-messages` (config `apiProtocol` falls back to `openai-completions`).
+  Thinking/tool_choice handling, vision fallback (`visionModel`) and unknown-model mapping
+  (`anthropicModel`) follow the measured behaviour of `opencode-codearts`.
 - **Automatic renewal**: the credential is renewed before it expires. If renewal fails the
   card tells you to sign in again instead of silently using a dead credential.
 - **Multiple accounts with rotation**: store more than one account (sign in again from the
@@ -36,8 +46,8 @@ Brings Huawei Cloud CodeArts into DeepSeek Harness (DSH), so the models CodeArts
   the DSH icon column, opening the full-page version of the settings card in the middle
   column (config `showSidebarPanel`; off by default, since that column is shared by the
   whole host).
-- **Fallback path**: you can also paste a bare security token in the card, for scripts or
-  troubleshooting.
+- **Fallback path**: when no OAuth account exists, the card’s AK/SK form (saved locally)
+  serves as the fallback sign-in method.
 - **CLI**: `status` / `models` / `usage` / `identity` / `doctor` / `logout` for checking
   sign-in state, discovering models and reading usage without a GUI.
 
@@ -60,10 +70,14 @@ browser by `dsh-client-hmr`.
 
 ## Usage
 
-1. Open DSH settings → CodeArts card → “Sign in with Huawei Cloud”.
+1. Open DSH settings → CodeArts card → “Sign in with Huawei Cloud”; where OAuth is not
+   available, expand “Use AK/SK sign-in (saved locally)” and enter an AK/SK.
 2. The browser opens the authorization page → sign in → it redirects back to a local
-   callback and the credential is written to `$DSH_HOME/.codearts-auth.json`.
-3. Start a new conversation, pick the `codearts` provider, then pick a model.
+   callback and the credential is stored. AK/SK is written to the same 0600 credential
+   document (`.codearts-accounts.json`); the UI only ever shows a masked AK.
+3. Start a new conversation, pick the `codearts` provider, then pick a model (the default
+   wire protocol is `anthropic-messages`; set `apiProtocol` to `openai-completions` to fall
+   back).
 
 ## CLI
 

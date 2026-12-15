@@ -3,6 +3,30 @@
 本文件记录本插件的重要改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **Anthropic Messages 协议兼容（只服务 DSH）**：内部 loopback shim 新增 `POST /anthropic/v1/messages`
+  （流式 SSE 与非流式 JSON），接受 `x-api-key`（仍为本进程 shared secret + 回环 Host/Origin 校验）；
+  pi-ai adapter 默认改用 `api: anthropic-messages`（配置 `apiProtocol` 可回退 `openai-completions`）。
+  协议细节对齐 `opencode-codearts` 实测决策：system/messages/tool_use/tool_result/图片/thinking
+  转换、`tool_choice` 窄化、`reasoning_effort` 归一化、视觉回落（`visionModel`）、未知模型映射
+  （`anthropicModel`）、Anthropic SSE 事件序列与错误归一化；并针对 DSH pi-ai 补上
+  `output_config.effort`（保留 high/max）、`message_delta` 回填 input/cache usage、ping 心跳保活。
+- **AK/SK 登录（设置界面输入 + 本地落盘）**：CodeArts 卡片新增 AK/SK 表单（AK、SK、可选
+  Security Token 与备注），复用 `.codearts-accounts.json`（0600）；与 OAuth 二选一且 OAuth 优先，
+  删光 OAuth 账号后 AK/SK 自动生效。不读取环境变量或 shell profile；SK 永不回传界面或日志；
+  AK/SK 模式下聊天/模型发现/用量走无 STS token 的 AK/SK 签名（自动省略 `x-auth-token` /
+  `X-Security-Token`），每日签到自动跳过并提示。
+- 新增配置项：`apiProtocol`（默认 `anthropic-messages`）、`anthropicModel`、`visionModel`
+  （后两者默认 `glm-5.3-flash`）。
+
+### 测试
+
+- 新增 `anthropic-transform`、`vision-routing`、`normalize`、`anthropic-shim`、
+  `pi-ai-anthropic-contract`、`aksk` 测试；全量测试通过。
+
 ## [1.4.22] - 2026-12-15
 
 ### 新增

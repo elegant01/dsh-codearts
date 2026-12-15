@@ -7,6 +7,8 @@
 ## 功能
 
 - **账号登录**：在设置卡片里点一次「使用华为云账号登录」，浏览器完成授权后凭证自动落盘，无需手工填写密钥。
+- **AK/SK 登录（界面输入）**：在卡片里填写华为云 AK/SK（可选临时 Security Token 与备注），本地 0600 落盘；与 OAuth 二选一，**OAuth 优先** —— 存在 OAuth 账号时只用 OAuth，删光 OAuth 账号后 AK/SK 自动生效。不读取环境变量或 shell profile。
+- **Anthropic Messages 协议兼容**：内部 loopback shim 同时提供 `POST /anthropic/v1/messages`（流式/非流式），pi-ai adapter 默认走 `anthropic-messages`（配置 `apiProtocol` 可回退 `openai-completions`）；thinking/tool_choice、视觉回落（`visionModel`）、未知模型映射（`anthropicModel`）等协议细节对齐 `opencode-codearts` 的实测行为。
 - **自动续期**：凭证过期前自动续期；续期失败会在卡片上提示重新登录，不会静默使用失效凭证。
 - **多账号轮转**：可以存多个账号（在卡片上再登录一次即可添加）。某个账号的会话槽位被占时，
   请求会自动换到下一个账号，不必干等 —— 这是「停止生成后重新提问要等半分钟」的正解。
@@ -16,7 +18,7 @@
 - **用量走势**：用量页顶部两张图 —— 近 7 天的**缓存命中率**按天一根柱子（分三档配色，掉了就说明系统提示词前缀变了或上下文变长），以及今天按小时的 token 量柱。逐小时口径从本版起才开始记，之前的钟点不回填；旧宿主不返回这两个序列时整块跳过，不会报错。
 - **图片输入**：支持视觉的模型可直接在对话里粘贴或拖入图片。
 - **侧边栏图标**：可选。在卡片「显示」页勾一下，DSH 左侧图标列里会多一个 CodeArts，点开直接在中间列显示整页版的设置卡片（配置项 `showSidebarPanel`，默认关闭 —— 那一列是全宿主共用的）。
-- **降级路径**：也可以在卡片里直接粘贴安全令牌，适用于脚本或排查场景。
+- **降级路径**：无 OAuth 账号时可用卡片里的 AK/SK 表单（本地保存）作为备用登录方式。
 - **命令行**：`status` / `models` / `usage` / `identity` / `doctor` / `logout` 六个子命令，便于在无图形界面时检查登录状态、发现模型与查用量。
 
 ## 安装
@@ -36,10 +38,10 @@ node scripts/deploy.mjs [profileDir]     # profileDir 默认 <用户目录>/.dsh
 
 ## 使用
 
-1. 打开 DSH 设置 → CodeArts 卡片 → 「使用华为云账号登录」。
-2. 浏览器打开授权页 → 登录华为云账号 → 自动跳回本机回调，凭证写入
-   `$DSH_HOME/.codearts-auth.json`。
-3. 新建对话，provider 选择 `codearts`，再选一个模型即可开始。
+1. 打开 DSH 设置 → CodeArts 卡片 → 「使用华为云账号登录」；没有华为云账号登录条件时，可在同一卡片展开「使用 AK/SK 登录（本地保存）」填写 AK/SK。
+2. 浏览器打开授权页 → 登录华为云账号 → 自动跳回本机回调，凭证写入账号文档；
+   AK/SK 写入同一份 0600 凭据文件（`.codearts-accounts.json`），界面只回显掩码 AK。
+3. 新建对话，provider 选择 `codearts`，再选一个模型即可开始（默认使用 `anthropic-messages` 协议；需要时可在配置里把 `apiProtocol` 改回 `openai-completions`）。
 
 ## 命令行
 
