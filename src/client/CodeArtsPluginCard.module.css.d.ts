@@ -39,6 +39,7 @@ declare const styles: {
   readonly "concurrencyValue": string
   readonly "count": string
   readonly "creditBlock": string
+  readonly "creditBuyLink": string
   readonly "creditFooter": string
   readonly "creditHint": string
   readonly "creditLink": string

@@ -58,6 +58,20 @@ export interface CodeArtsCredits {
   isCreditPackage: boolean
   /** 变更/购买套餐的官方页面。 */
   packageUrl?: string
+  /**
+   * 本机智能体团队（local_agentteam）试用状态，来自 `package.package_features`。
+   *
+   * 26.12.100 官方客户端的 handleAgentTeamTrial 同源字段：试用未开始/未下发时
+   * trialDaysLeft 为 null，此时界面不展示（与官方一致）。
+   */
+  agentTeamTrial?: {
+    /** 试用总天数（例如 14）。 */
+    trialDays: number
+    /** 剩余天数；null 表示未开始或上游没给。 */
+    trialDaysLeft: number | null
+    /** 试用是否已激活。 */
+    enabled: boolean
+  }
   /** 额度周期起止（end 就是「限额重置日期」）。 */
   periodStart?: string
   periodEnd?: string
@@ -197,6 +211,7 @@ export function parseCreditStatistics(raw: unknown): CodeArtsCredits | undefined
     planStatus: mapPlanStatus(firstString(pkg.status)),
     isCreditPackage: pkg.is_credit_package === true,
     ...packageUrl === '' ? {} : { packageUrl },
+    ...parseAgentTeamTrial(pkg.package_features),
     ...periodStart === '' ? {} : { periodStart },
     ...periodEnd === '' ? {} : { periodEnd },
     total,
@@ -210,6 +225,26 @@ export function parseCreditStatistics(raw: unknown): CodeArtsCredits | undefined
 function pick(key: 'bonus' | 'basic' | 'onDemand', value: CodeArtsCreditCategory | undefined): Record<string, CodeArtsCreditCategory> {
   return value === undefined ? {} : { [key]: value }
 }
+
+/**
+ * 解析 `package.package_features.local_agentteam`（26.12.100 新增的试用下发）。
+ *
+ * 官方 handleAgentTeamTrial 的口径：`trial_days != null` 才认为有效；`trial_days_left`
+ * 缺失时置 null（官方 `?? null` 同款），界面据此决定是否展示剩余天数。
+ */
+function parseAgentTeamTrial(raw: unknown): Record<string, NonNullable<CodeArtsCredits['agentTeamTrial']>> {
+  const feature = asRecord(asRecord(raw).local_agentteam)
+  const trialDays = nonNegative(feature.trial_days)
+  if (trialDays === undefined) return {}
+  return {
+    agentTeamTrial: {
+      trialDays,
+      trialDaysLeft: nonNegative(feature.trial_days_left) ?? null,
+      enabled: feature.enabled === true,
+    },
+  }
+}
+
 
 /** 解析 `GET /api/v1/user/tokens/balance` 的响应（`result` 里是额度口径）。 */
 export function parseTokenBalance(raw: unknown): CodeArtsTokenQuota | undefined {

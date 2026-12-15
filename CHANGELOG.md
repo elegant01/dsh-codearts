@@ -3,6 +3,17 @@
 本文件记录本插件的重要改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.22] - 2026-12-15
+
+### 新增
+
+- **用量卡片新增「购买积分包」入口**：积分明细链接旁多一条「购买积分包 →」，直达华为云购买页
+  （26.12.100 官方客户端 `product.json` 的 `individualAddPoints` 直出，积分不够时不用再自己去控制台翻）。
+- **卡片展示本机智能体团队试用剩余天数**：解析 26.12.100 新下发的
+  `package.package_features.local_agentteam`（与官方 `handleAgentTeamTrial` 同口径：`trial_days` 缺失不展示、
+  `trial_days_left` 缺失记 null），套餐 Tag 旁显示「智能体团队试用剩 x/14 天」——试用激活中是蓝色，
+  未激活/已用完是灰色。旧版上游不下发这个字段时自动隐藏，不影响其他展示。
+
 ## [1.4.21] - 2026-12-13
 
 ### 修复

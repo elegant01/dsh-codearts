@@ -86,6 +86,39 @@ describe('parseCreditStatistics', () => {
     expect(parseCreditStatistics({ metrics: 'nope' })).toBeUndefined()
   })
 
+  it('reads local_agentteam trial from package_features (26.12.100)', () => {
+    const body = {
+      ...STATISTICS_BODY,
+      package: {
+        ...STATISTICS_BODY.package,
+        package_features: {
+          local_agentteam: { enabled: true, trial_days: 14, trial_days_left: 5 },
+        },
+      },
+    }
+    const result = parseCreditStatistics(body)
+    expect(result?.agentTeamTrial).toEqual({ trialDays: 14, trialDaysLeft: 5, enabled: true })
+  })
+
+  it('keeps agentTeamTrial undefined when package_features is absent', () => {
+    const result = parseCreditStatistics(STATISTICS_BODY)
+    expect(result?.agentTeamTrial).toBeUndefined()
+  })
+
+  it('maps missing trial_days_left to null instead of hiding the trial', () => {
+    const body = {
+      ...STATISTICS_BODY,
+      package: {
+        ...STATISTICS_BODY.package,
+        package_features: {
+          local_agentteam: { enabled: false, trial_days: 14 },
+        },
+      },
+    }
+    const result = parseCreditStatistics(body)
+    expect(result?.agentTeamTrial).toEqual({ trialDays: 14, trialDaysLeft: null, enabled: false })
+  })
+
   it('returns undefined when usageTotalPackageCredit is absent', () => {
     expect(parseCreditStatistics({ metrics: [{ name: 'usageDataChatMessages', value: -1 }] })).toBeUndefined()
   })

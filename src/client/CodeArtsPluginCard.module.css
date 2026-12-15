@@ -432,6 +432,11 @@
   margin-top: 8px;
 }
 
+/* 「购买积分包」跟在明细链接后面，隔开一点避免误点。 */
+.creditBuyLink {
+  margin-left: 14px;
+}
+
 .creditFooter {
   display: flex;
   align-items: center;

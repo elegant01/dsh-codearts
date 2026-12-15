@@ -87,6 +87,15 @@ function modelName(choice: ModelChoice): string {
 /** 官方用量明细页。 */
 const OFFICIAL_USAGE_URL = 'https://codearts.huaweicloud.com/portal/settings/personal-usage'
 
+/**
+ * 购买积分包页（26.12.100 product.json `individualAddPoints` 直出）。
+ *
+ * 上游对个人/企业给两条 URL，个人版入口在这里兜底；响应里的 package_url
+ * 是套餐管理页，跟「买包」不是一回事，所以单独放一条链接。
+ */
+const ADD_POINTS_URL =
+  'https://console.huaweicloud.com/devcloud/?region=cn-north-4&locale=zh-cn#/subscribe/packageBuy?packageType=codearts_doer_credits_pkg_individual_buy'
+
 /** 插件仓库：卡片上唯一值得跳出去的外链，顺带求一个 Star。 */
 const GITHUB_REPO_URL = 'https://github.com/elegant01/dsh-codearts'
 
@@ -478,6 +487,14 @@ function CreditBlock({
           >
             {t('creditsDetailLink')}
           </a>
+          <a
+            className={`${styles.link} ${styles.creditLink} ${styles.creditBuyLink}`}
+            href={ADD_POINTS_URL}
+            target="_blank"
+            rel="noreferrer"
+          >
+            {t('creditsBuyPackLink')}
+          </a>
         </>
       ) : (
         <p className={styles.creditHint}>
@@ -489,6 +506,14 @@ function CreditBlock({
           {claiming ? t('claimPending') : claimedToday ? t('claimButtonDone') : t('claimButton')}
         </Button>
         {c !== undefined && <Tag tone="quiet">{c.planName}</Tag>}
+        {c?.agentTeamTrial !== undefined && c.agentTeamTrial.trialDaysLeft !== null && (
+          <Tag tone={c.agentTeamTrial.enabled ? 'info' : 'quiet'}>
+            {t('creditsAgentTeamTrial', {
+              left: c.agentTeamTrial.trialDaysLeft,
+              total: c.agentTeamTrial.trialDays,
+            })}
+          </Tag>
+        )}
       </div>
       {/*
         金额别写死：上游的每日签到活动会变（2026-11-13 实测已经是「每日签到领100积分」，

@@ -191,6 +191,8 @@ export interface CodeArtsSettingsKey {
   creditsUpdated: string
   creditsReset: string
   creditsDetailLink: string
+  creditsBuyPackLink: string
+  creditsAgentTeamTrial: string
   creditsTokensToday: string
   creditsTokensBalance: string
   creditsUnavailable: string
@@ -450,6 +452,8 @@ export const zh: CodeArtsSettingsKey = {
   creditsUpdated: '{time} 更新',
   creditsReset: '额度重置 {date}',
   creditsDetailLink: '查看积分明细 →',
+  creditsBuyPackLink: '购买积分包 →',
+  creditsAgentTeamTrial: '智能体团队试用剩 {left}/{total} 天',
   creditsTokensToday: '今日 token {used} / {limit}',
   creditsTokensBalance: '余额 {balance}',
   creditsUnavailable: '积分不可用：{message}',
@@ -698,6 +702,8 @@ export const en: CodeArtsSettingsKey = {
   creditsUpdated: 'updated {time}',
   creditsReset: 'Quota resets {date}',
   creditsDetailLink: 'View credit details →',
+  creditsBuyPackLink: 'Buy credit pack →',
+  creditsAgentTeamTrial: 'Agent team trial {left}/{total} days left',
   creditsTokensToday: 'Today {used} / {limit} tokens',
   creditsTokensBalance: '{balance} left',
   creditsUnavailable: 'Credits unavailable: {message}',
