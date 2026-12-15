@@ -21,11 +21,31 @@
   `X-Security-Token`），每日签到自动跳过并提示。
 - 新增配置项：`apiProtocol`（默认 `anthropic-messages`）、`anthropicModel`、`visionModel`
   （后两者默认 `glm-5.3-flash`）。
+- **SM4-GCM 传输加密（参考 CodeArts CLI 26.11.33）**：卡片「显示」页新增「传输加密（SM4-GCM）」
+  开关（配置 `transportEncrypt`，**默认关闭**，OpenAI 与 Anthropic 两条协议共用）。打开后
+  聊天请求先做 P-256 ECDH 密钥交换，SM4-GCM 加密请求体（AAD `METHOD|pathname|timestamp`）、
+  逐帧解密加密 SSE（AAD `keyId|frameIndex`），会话密钥缓存并在到期前 5 分钟刷新；协商、
+  加密或上游拒收（400/404/405/415/`ENCRYPT_KEY_EXPIRED`）时自动回退签名明文。
+- **响应兜底**：清理上游 `"<|message_end|>"` 控制符；模型把最终答案只放进
+  `reasoning_content` 时回填为正文；上游缺 `finish_reason` 时补 `stop`/`tool_calls`，
+  避免客户端一直转圈或重试。
+- **CLI 26.11.33 风控/追踪头**：聊天请求补齐 `x-ot-trace-id`、`x-ot-span-id`、
+  `x-snap-traceid`、session/affinity、plugin/ide 版本、`client-ip`、`user-msg-id`、
+  `created-time`、`model-id/name` 等官方客户端头；明文模式计入签名，加密模式在签名后追加。
+- **直连网络策略**：检测到代理环境变量时设置 `NO_PROXY=*`，避免本地代理重置 TLS 握手；
+  两条协议的连接失败都给出 DNS/拒绝/超时/TLS/中断的可读提示。OpenAI 429 响应补
+  `Retry-After: 1`，上下文超限错误带上目录窗口值。
+- **模型目录保留上游原始字段与本地快照**：内置/福利/agent-center 三路发现的完整记录挂在
+  `upstream` 上（`model_desc`、`model_category`、`credit`、`time_slots`、`intervals` 等），
+  经合并与参数回填不丢失；内置来源同时过滤 `display_enabled === false`。每轮成功发现后把
+  目录原子写入 `$DSH_HOME/.codearts-models.json`（0600），有已存账号时启动先用上次快照
+  垫底，首轮发现成功即覆盖。
 
 ### 测试
 
 - 新增 `anthropic-transform`、`vision-routing`、`normalize`、`anthropic-shim`、
-  `pi-ai-anthropic-contract`、`aksk` 测试；全量测试通过。
+  `pi-ai-anthropic-contract`、`aksk`、`transport-security`、`http` 测试；补响应兜底、
+  风控头、原始模型字段与 SM4 开关的覆盖；全量测试通过。
 
 ## [1.4.22] - 2026-12-15
 

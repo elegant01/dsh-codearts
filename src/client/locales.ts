@@ -260,6 +260,9 @@ export interface CodeArtsSettingsKey {
   displayQueueWaitTitle: string
   displayQueueWaitHint: string
   displayQueueWaitToggle: string
+  displayTransportEncryptTitle: string
+  displayTransportEncryptHint: string
+  displayTransportEncryptToggle: string
   displayKeeperTitle: string
   displayKeeperHint: string
   displayKeeperToggle: string
@@ -528,6 +531,9 @@ export const zh: CodeArtsSettingsKey = {
   displayQueueWaitTitle: '排队等待',
   displayQueueWaitHint: '上游在高峰期会回「当前请求量较大，您排在第 N 位」。打开这一项后，插件不再直接报错，而是提前打开回复流、每 20 秒发一个空帧保住连接，一直轮询到轮到再继续（最长 15 分钟）。代价：等待期间界面上已经开始「回复」，而且这一条请求会一直占着；想立刻做别的事可以点「停止生成」。默认关闭，因为这是让你自己决定要不要等。',
   displayQueueWaitToggle: '排队时一直等到轮到（最长 15 分钟，默认关闭）',
+  displayTransportEncryptTitle: '传输加密（SM4-GCM）',
+  displayTransportEncryptHint: '按 CodeArts CLI 26.11.33 的协议协商 P-256 会话密钥，使用 SM4-GCM 加密聊天请求体并解密响应流；OpenAI 与 Anthropic 两条协议共用这一开关。默认关闭：协商或加密失败会自动回退签名明文，不影响可用性。',
+  displayTransportEncryptToggle: '开启 SM4-GCM 传输加密（默认关闭）',
   displayKeeperTitle: '常驻保活（DSH 关掉后仍续登录）',
   displayKeeperHint: '上游给的登录凭证只活 2 小时，但要靠它换新的登录凭证（refresh token），那个能活 30 天。打开这一项后，DSH 会在系统里另起一个独立的后台进程，每 20 分钟替你续一次——所以哪怕 DSH 关着、好几天不开，回来也不用重新登录。这个进程不随 DSH 退出，要用下面的「结束」按钮手动停。默认关闭：不经你同意就在系统里留一个常驻进程不合适。',
   displayKeeperToggle: '开启常驻保活进程（默认关闭）',
@@ -792,6 +798,9 @@ export const en: CodeArtsSettingsKey = {
   displayQueueWaitTitle: 'Queue waiting',
   displayQueueWaitHint: 'At peak times upstream answers "the request volume is high, you are #N in the queue". With this on, the plugin stops failing immediately: it opens the reply stream early and sends an empty frame every 20 seconds to keep the connection alive, polling until your turn (up to 15 minutes). The trade-off: the UI already looks like an answer in progress, and the request stays occupied — press "Stop generating" if you need to do something else. Off by default, because whether to wait is your call.',
   displayQueueWaitToggle: 'Wait for your turn when queued (up to 15 minutes, off by default)',
+  displayTransportEncryptTitle: 'Transport encryption (SM4-GCM)',
+  displayTransportEncryptHint: 'Negotiates a P-256 session key with the CodeArts CLI 26.11.33 protocol, encrypts chat request bodies with SM4-GCM and decrypts the response stream; the same switch applies to both OpenAI and Anthropic paths. Off by default: negotiation or encryption failures fall back to signed plaintext, so availability is unaffected.',
+  displayTransportEncryptToggle: 'Enable SM4-GCM transport encryption (off by default)',
   displayKeeperTitle: 'Keep-alive process (stays signed in while DSH is closed)',
   displayKeeperHint: 'The login token upstream hands out only lives 2 hours, but the refresh token behind it lives 30 days. With this on, DSH starts a separate background process that refreshes the credential every 20 minutes — so even after DSH has been closed for days, you come back without signing in again. That process outlives DSH; stop it with the button below. Off by default: leaving a resident process on your machine without asking is not something a plugin should do.',
   displayKeeperToggle: 'Run the keep-alive background process (off by default)',

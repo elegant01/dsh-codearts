@@ -36,11 +36,14 @@ import {
   CodeArtsCatalog,
   filterEnabledModels,
   isBenefitModel,
+  setDiscoveredBenefitModels,
   withContextWindowOverride,
   withMaxTokensOverride,
   type CodeArtsModelInfo,
 } from './catalog.ts'
 import { refreshCatalog } from './discovery.ts'
+import { installDirectNetworkPolicy } from './http.ts'
+import { loadModelsSnapshot, persistModelsSnapshot } from './model-snapshot.ts'
 import { CodeArtsUsageTracker, codeartsUsagePath } from './usage.ts'
 import { CodeArtsQueueGate } from './queue.ts'
 import { CodeArtsCreditCache } from './credits.ts'
@@ -234,6 +237,13 @@ export interface Config {
    * 主动选择的行为，所以不默认开。
    */
   queueWaitUntilReady?: boolean
+  /**
+   * SM4-GCM 传输加密（参考 CodeArts CLI 26.11.33）。缺省 = **关**。
+   *
+   * 打开后 OpenAI 与 Anthropic 两条入站协议发出的上游聊天请求都会先协商
+   * P-256 会话密钥并加密请求体、解密响应；协商/加密失败自动回退明文。
+   */
+  transportEncrypt?: boolean
 }
 
 interface VolatileValue<T> {
@@ -276,6 +286,7 @@ export const Config: z<Config> = z.object({
   autoClaim: z.boolean().default(false).description('Automatically claim the daily sign-in credits for every signed-in account').volatile(),
   keepAliveDaemon: z.boolean().default(false).description('Keep a detached background process that refreshes the OAuth credential while DSH is closed').volatile(),
   queueWaitUntilReady: z.boolean().default(false).description('When upstream rejects with "queued", keep the stream alive and wait up to 15 minutes for a turn instead of failing (issue #10)').volatile(),
+  transportEncrypt: z.boolean().default(false).description('Encrypt CodeArts chat requests with SM4-GCM (P-256 key exchange, both protocols). Off by default; negotiation/encryption failures fall back to signed plaintext.').volatile(),
 }) as unknown as z<Config>
 
 function settingsCompatNamespace(ctx: Context): SettingsNamespace {
@@ -305,6 +316,8 @@ function concurrencyCaps(value: Readonly<Record<string, number>> | undefined): R
 
 export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
   const config = unwrapConfig(rawConfig)
+  // CodeArts 必须直连：代理环境变量会让 TLS 握手被本地代理重置。
+  installDirectNetworkPolicy()
   // 输出上限覆盖是模块级状态（`upstream.maxTokensCeilingFor` 在 shim 的两道钳制里查它），
   // 首轮发现与本进程的第一条请求就要用上，所以先灌进去（issue #15）。
   setMaxTokenOverrides(config.maxTokensOverrides)
@@ -349,6 +362,20 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
    * 和上个进程相同无关。老宿主没有这个事件（cordis 按名字派发），emit 无害。
    */
   let announcedCatalog = ''
+  // 上一次成功发现的快照：只在有已存账号时加载（登出后不拿旧名单冒充可用模型），
+  // 首轮发现成功就会覆盖它。
+  try {
+    if ((await store.list()).length > 0) {
+      const snapshot = loadModelsSnapshot()
+      if (snapshot !== null) {
+        catalog.set(snapshot.models)
+        setDiscoveredBenefitModels(snapshot.models.filter(model => model.benefit === true).map(model => model.id))
+        ctx.logger.debug(`dsh-codearts: loaded ${snapshot.models.length} models from the last snapshot`)
+      }
+    }
+  } catch {
+    // 快照损坏或读盘失败都不能阻断插件启动。
+  }
   const announceCatalog = (): void => {
     const signature = catalogSignature(catalog.current())
     if (signature === announcedCatalog) return
@@ -539,6 +566,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     autoClaim: current().autoClaim === true,
     keepAliveDaemon: current().keepAliveDaemon === true,
     queueWait: current().queueWaitUntilReady === true,
+    transportEncrypt: current().transportEncrypt === true,
   })
 
   const setDock = async (patch: Partial<CodeArtsDockFlags>): Promise<boolean> => {
@@ -553,6 +581,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       ...patch.autoClaim === undefined ? {} : { autoClaim: patch.autoClaim },
       ...patch.keepAliveDaemon === undefined ? {} : { keepAliveDaemon: patch.keepAliveDaemon },
       ...patch.queueWait === undefined ? {} : { queueWaitUntilReady: patch.queueWait },
+      ...patch.transportEncrypt === undefined ? {} : { transportEncrypt: patch.transportEncrypt },
     })
     return true
   }
@@ -859,6 +888,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       // 卡片上的手动刷新同样要通知宿主（issue #28）：模型选择器不会自己重拉。
       announceCatalog()
       const models = catalog.current()
+      if (outcome?.anySucceeded === true && models.length > 0) persistModelsSnapshot(models)
       return {
         models: models.length,
         benefit: models.filter(model => isBenefitModel(model.id)).length,
@@ -966,6 +996,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       if (outcome === undefined || stopped) return
       // 目录真的变了才广播（issue #28）：失败的一轮保留旧目录、签名不变，不打扰前端。
       announceCatalog()
+      if (outcome.anySucceeded && catalog.current().length > 0) persistModelsSnapshot(catalog.current())
       if (outcome.anySucceeded) {
         const free = outcome.models.filter(model => model.benefit === true).length
         ctx.logger.debug(
@@ -1194,6 +1225,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     waitInQueue: () => current().queueWaitUntilReady === true,
     anthropicModel: () => current().anthropicModel,
     visionModel: () => current().visionModel,
+    transportEncrypt: () => current().transportEncrypt === true,
   })
 
   // 账本懒加载：读盘失败/文件不存在都不影响插件启动。

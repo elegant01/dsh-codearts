@@ -76,6 +76,14 @@ export interface CodeArtsModelInfo {
    * 到底有没有它。种子里那份静态名单只是冷启动兜底（见 `isBenefitModel`）。
    */
   benefit?: boolean
+  /**
+   * 上游返回的原始模型记录（原样保留，不做字段裁剪）。
+   *
+   * 内置 / 福利 / agent-center 三路的结构各不相同，`model_desc`、`model_category`、
+   * `model_sku`、`provider`、`channel_source`、`credit`、`time_slots`、`intervals`
+   * 等字段这里都不解释，只保证从发现到目录不丢失。参考实现同样保留完整记录。
+   */
+  upstream?: Record<string, unknown>
 }
 
 /**
@@ -531,6 +539,7 @@ export function backfillParams(
       // 倍率只来自发现：参数表里的占位条目没有 ratio，绝不能拿它当兜底。
       ...(current.ratio === undefined ? {} : { ratio: current.ratio }),
       ...(current.thinking === undefined ? {} : { thinking: current.thinking }),
+      ...(current.upstream === undefined ? {} : { upstream: current.upstream }),
       ...(current.benefit === true ? { benefit: true } : {}),
     })
   }

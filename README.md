@@ -9,6 +9,7 @@
 - **账号登录**：在设置卡片里点一次「使用华为云账号登录」，浏览器完成授权后凭证自动落盘，无需手工填写密钥。
 - **AK/SK 登录（界面输入）**：在卡片里填写华为云 AK/SK（可选临时 Security Token 与备注），本地 0600 落盘；与 OAuth 二选一，**OAuth 优先** —— 存在 OAuth 账号时只用 OAuth，删光 OAuth 账号后 AK/SK 自动生效。不读取环境变量或 shell profile。
 - **Anthropic Messages 协议兼容**：内部 loopback shim 同时提供 `POST /anthropic/v1/messages`（流式/非流式），pi-ai adapter 默认走 `anthropic-messages`（配置 `apiProtocol` 可回退 `openai-completions`）；thinking/tool_choice、视觉回落（`visionModel`）、未知模型映射（`anthropicModel`）等协议细节对齐 `opencode-codearts` 的实测行为。
+- **SM4-GCM 传输加密（可选，默认关闭）**：卡片「显示」页新增开关，OpenAI 与 Anthropic 两条协议共用。打开后聊天请求先协商 P-256 会话密钥（`/api/v1/security/key-exchange`），请求体与响应流用 SM4-GCM 加解密；协商/加密失败自动回退签名明文，不影响可用性。
 - **自动续期**：凭证过期前自动续期；续期失败会在卡片上提示重新登录，不会静默使用失效凭证。
 - **多账号轮转**：可以存多个账号（在卡片上再登录一次即可添加）。某个账号的会话槽位被占时，
   请求会自动换到下一个账号，不必干等 —— 这是「停止生成后重新提问要等半分钟」的正解。

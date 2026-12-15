@@ -37,6 +37,7 @@ import { AKSK_ACCOUNT_ID, codeartsAccountsPath, CodeArtsAccountStore, type CodeA
 import { FALLBACK_CODEARTS_MODELS, isBenefitModel } from './catalog.ts'
 import { discoverModels } from './discovery.ts'
 import { fetchCallerIdentity } from './upstream.ts'
+import { installDirectNetworkPolicy } from './http.ts'
 import { CodeArtsUsageTracker, codeartsUsagePath } from './usage.ts'
 import { CODEARTS_VERSION } from './version.ts'
 
@@ -450,6 +451,7 @@ async function logout(jsonOutput: boolean): Promise<number> {
 }
 
 async function main(): Promise<void> {
+  installDirectNetworkPolicy()
   const args = process.argv.slice(2)
   const jsonOutput = args.includes('--json')
   const fix = args.includes('--fix')

@@ -243,6 +243,47 @@ describe('end-to-end: OpenAI-shaped upstream stream', () => {
     const res = await postSse(port, bearer, ASK)
     expect(deltaText(res.text)).toBe('ab')
   })
+
+  it('strips the upstream end-of-message control token from content and reasoning', async () => {
+    await startShim([
+      'data: {"choices":[{"index":0,"delta":{"reasoning_content":"思<|message_end|>考"},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"content":"a<|message_end|>b"},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ])
+    const res = await postSse(port, bearer, ASK)
+    expect(deltaText(res.text)).toBe('ab')
+    const frames = payloads(res.text) as { choices?: { delta?: { reasoning_content?: string } }[] }[]
+    const reasoning = frames.flatMap(frame => frame.choices ?? [])
+      .map(choice => choice.delta?.reasoning_content)
+      .filter(Boolean)
+      .join('')
+    expect(reasoning).toBe('思考')
+    expect(res.text).not.toContain('<|message_end|>')
+  })
+
+  it('promotes a reasoning-only final answer into content', async () => {
+    await startShim([
+      'data: {"choices":[{"index":0,"delta":{"reasoning_content":"答案是 42"},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ])
+    const res = await postSse(port, bearer, ASK)
+    expect(deltaText(res.text)).toContain('答案是 42')
+  })
+
+  it('synthesizes a missing finish_reason so clients do not retry a completed stream', async () => {
+    await startShim([
+      'data: {"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}]}\n\n',
+      'data: [DONE]\n\n',
+    ])
+    const res = await postSse(port, bearer, ASK)
+    const frames = payloads(res.text) as { choices?: { finish_reason?: string | null }[] }[]
+    const finishReasons = frames.flatMap(frame => frame.choices ?? [])
+      .map(choice => choice.finish_reason)
+      .filter(reason => reason !== null && reason !== undefined)
+    expect(finishReasons).toContain('stop')
+  })
 })
 
 describe('end-to-end: legacy cumulative-snapshot protocol', () => {

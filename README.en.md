@@ -20,6 +20,11 @@ Brings Huawei Cloud CodeArts into DeepSeek Harness (DSH), so the models CodeArts
   to `anthropic-messages` (config `apiProtocol` falls back to `openai-completions`).
   Thinking/tool_choice handling, vision fallback (`visionModel`) and unknown-model mapping
   (`anthropicModel`) follow the measured behaviour of `opencode-codearts`.
+- **SM4-GCM transport encryption (optional, off by default)**: a switch on the card’s
+  Display tab covers both the OpenAI and Anthropic protocols. When enabled, chat requests
+  first negotiate a P-256 session key (`/api/v1/security/key-exchange`), then encrypt the
+  request body and decrypt the response stream with SM4-GCM. Negotiation or encryption
+  failures fall back to signed plaintext, so the feature is purely additive.
 - **Automatic renewal**: the credential is renewed before it expires. If renewal fails the
   card tells you to sign in again instead of silently using a dead credential.
 - **Multiple accounts with rotation**: store more than one account (sign in again from the

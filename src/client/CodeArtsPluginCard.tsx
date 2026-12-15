@@ -194,7 +194,7 @@ type Translate = CodeArtsPluginCardInjected['t']
 type CardTab = 'accounts' | 'models' | 'usage' | 'display'
 
 /** 「显示」页的开关键（与 CodeArtsDockFlags 一一对应）。 */
-type DockKey = 'credits' | 'queue' | 'sidebar' | 'settingsEntry' | 'modelDetail' | 'autoClaim' | 'keepAliveDaemon' | 'queueWait'
+type DockKey = 'credits' | 'queue' | 'sidebar' | 'settingsEntry' | 'modelDetail' | 'autoClaim' | 'keepAliveDaemon' | 'queueWait' | 'transportEncrypt'
 
 /** GET/POST /api/codearts/dock 的文档（后端契约见 web-status.ts 的 CodeArtsDockFlags）。 */
 interface DockDoc {
@@ -207,6 +207,7 @@ interface DockDoc {
     autoClaim?: boolean
     keepAliveDaemon?: boolean
     queueWait?: boolean
+    transportEncrypt?: boolean
   }
   writable?: boolean
 }
@@ -2803,6 +2804,29 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                       disabled={!dockWritable || dockSavingKeys.has('queueWait')}
                       onChange={on => void toggleDock('queueWait', on)}
                       label={t('displayQueueWaitToggle')}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/*
+                SM4-GCM 传输加密：OpenAI 与 Anthropic 两条协议共用，默认关闭。
+                协商/加密失败会自动回退明文，所以打开它的风险是「加密不一定生效」，
+                而不是聊天不可用。
+              */}
+              <div className={styles.section}>
+                <div className={styles.sectionHead}>
+                  <span className={styles.sectionLabel}>{t('displayTransportEncryptTitle')}</span>
+                </div>
+                <p className={styles.hint}>{t('displayTransportEncryptHint')}</p>
+                <div className={styles.choices}>
+                  <div className={styles.choiceRow}>
+                    <Checkbox
+                      className={styles.check}
+                      checked={dock.transportEncrypt === true}
+                      disabled={!dockWritable || dockSavingKeys.has('transportEncrypt')}
+                      onChange={on => void toggleDock('transportEncrypt', on)}
+                      label={t('displayTransportEncryptToggle')}
                     />
                   </div>
                 </div>
