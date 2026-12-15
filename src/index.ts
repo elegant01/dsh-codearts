@@ -863,6 +863,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     },
     dock,
     setDock,
+    transportEncrypt: () => current().transportEncrypt === true,
     keeper: keeperView,
     stopKeeper: async () => {
       const outcome = await stopKeeperProcess()

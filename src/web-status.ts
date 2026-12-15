@@ -538,6 +538,8 @@ export interface CodeArtsStatusRouteOptions {
   dock?: () => CodeArtsDockFlags
   /** 写入显隐开关。返回 false 表示没接 settings provider，卡片据此把勾选框置灰。 */
   setDock?: (patch: Partial<CodeArtsDockFlags>) => Promise<boolean>
+  /** SM4-GCM transport encryption switch, shared by chat and the model probe. */
+  transportEncrypt?: () => boolean
   /**
    * 守护进程的当前状态（pid、心跳、上一轮续期结果）。
    *
@@ -1665,7 +1667,9 @@ async function probeModel(
       last = '凭据不可用，请重新登录'
       continue
     }
-    const result = await chatStream(credential, prepareChatBody(raw), signal)
+    const prepared = prepareChatBody(raw)
+    if (deps.transportEncrypt?.() === true) prepared.transportEncrypt = true
+    const result = await chatStream(credential, prepared, signal)
     if (!result.ok) {
       last = upstreamErrorMessage(result.message, result.status)
       if (result.kind === 'iam_stale') {
