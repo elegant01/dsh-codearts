@@ -168,7 +168,7 @@ afterEach(async () => {
   await shim?.close()
 })
 
-async function startEncryptedShim(): Promise<{
+async function startEncryptedShim(enabled = true): Promise<{
   port: number
   bearer: string
   state: { keyExchanges: number; chatBodies: string[]; chatHeaders: Record<string, string>[] }
@@ -193,6 +193,17 @@ async function startEncryptedShim(): Promise<{
     }
     state.chatBodies.push(String(init?.body ?? ''))
     state.chatHeaders.push(init?.headers ?? {})
+    if (!enabled) {
+      return new Response([
+        'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"明文"},"finish_reason":null}]}',
+        'data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+        'data: [DONE]',
+        '',
+      ].join('\n\n'), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    }
     if (serverKey === undefined) throw new Error('chat arrived before key exchange')
     return new Response(encryptedSse(serverKey, [
       'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"加密"},"finish_reason":null}]}',
@@ -212,13 +223,45 @@ async function startEncryptedShim(): Promise<{
       forceRefresh: async () => undefined,
     } as never,
     catalog: { current: () => CATALOG } as never,
-    transportEncrypt: () => true,
+    transportEncrypt: () => enabled,
   })
   await shim.ready
   return { port: Number(new URL(shim.baseUrl()).port), bearer: shim.token(), state }
 }
 
 describe('transport encryption through the shim (both protocols)', () => {
+  it('keeps both protocols on signed plaintext when the switch is off', async () => {
+    const { port, bearer, state } = await startEncryptedShim(false)
+    const openai = await raw(port, '/v1/chat/completions', { authorization: `Bearer ${bearer}` }, {
+      model: 'GLM-5.2',
+      stream: true,
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+    expect(openai.status).toBe(200)
+    expect(openai.text).toContain('明文')
+
+    const anthropic = await raw(port, '/anthropic/v1/messages', { 'x-api-key': bearer }, {
+      model: 'GLM-5.2',
+      max_tokens: 64,
+      stream: true,
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+    expect(anthropic.status).toBe(200)
+    expect(anthropic.text).toContain('明文')
+
+    // 开关默认关闭：不协商密钥，两协议都发普通 JSON。
+    expect(state.keyExchanges).toBe(0)
+    expect(state.chatBodies).toHaveLength(2)
+    for (const body of state.chatBodies) {
+      expect(JSON.parse(body)).toMatchObject({ messages: [{ role: 'user', content: 'hi' }] })
+    }
+    for (const headers of state.chatHeaders) {
+      expect(headers['content-type']).toBe('application/json')
+      expect(headers['x-encrypt-algo']).toBeUndefined()
+      expect(headers.authorization).toMatch(/^SDK-HMAC-SHA256 /)
+    }
+  })
+
   it('encrypts OpenAI and Anthropic requests and decrypts both response streams', async () => {
     const { port, bearer, state } = await startEncryptedShim()
     const openai = await raw(port, '/v1/chat/completions', { authorization: `Bearer ${bearer}` }, {
