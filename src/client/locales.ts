@@ -74,6 +74,21 @@ export interface CodeArtsSettingsKey {
   signingIn: string
   openManually: string
   manualToken: string
+  /** AK/SK 登录（本地保存，与 OAuth 二选一，OAuth 优先）。 */
+  akskLogin: string
+  akskToolbarAdd: string
+  akskAccessKeyLabel: string
+  akskAccessKeyPlaceholder: string
+  akskSecretKeyLabel: string
+  akskSecretKeyPlaceholder: string
+  akskSecurityTokenLabel: string
+  akskSecurityTokenPlaceholder: string
+  akskSave: string
+  akskClear: string
+  akskActiveHint: string
+  akskInactiveHint: string
+  akskTag: string
+  akskClaimHint: string
   loginFailed: string
   /** 远程部署：浏览器回调打不到服务器时，粘贴地址栏里的回调地址（issue #26）。 */
   remoteCallbackHint: string
@@ -296,7 +311,7 @@ export const zh: CodeArtsSettingsKey = {
   statusSignedOut: '未登录',
   statusExpired: '凭证已过期',
   descSignedIn: '凭证已就绪，勾选的模型会出现在模型选择器里。',
-  descSignedOut: '用华为云账号登录，或手动粘贴一个 CodeArts cloud_dragon_token。',
+  descSignedOut: '用华为云账号登录（优先），或在下方填写 AK/SK（本地保存，OAuth 优先生效）。',
   statusLoading: '加载中…',
   statusUnavailable: '状态读取失败',
   descLoading: '正在读取账号、模型与用量…',
@@ -353,6 +368,20 @@ export const zh: CodeArtsSettingsKey = {
   signingIn: '登录中…（请在浏览器完成授权）',
   openManually: '若未自动打开，请手动访问：',
   manualToken: '手动粘贴 token（降级）',
+  akskLogin: '使用 AK/SK 登录（本地保存）',
+  akskToolbarAdd: '填写 AK/SK',
+  akskAccessKeyLabel: 'Access Key (AK)',
+  akskAccessKeyPlaceholder: '华为云 Access Key Id',
+  akskSecretKeyLabel: 'Secret Key (SK)',
+  akskSecretKeyPlaceholder: '华为云 Secret Access Key',
+  akskSecurityTokenLabel: 'Security Token（可选）',
+  akskSecurityTokenPlaceholder: '临时 AK/SK 才需要填写',
+  akskSave: '保存 AK/SK',
+  akskClear: '清除 AK/SK',
+  akskActiveHint: '当前使用本地保存的 AK/SK。用华为云账号登录后将自动切换为 OAuth（OAuth 优先）。',
+  akskInactiveHint: '本地已保存 AK/SK（{ak}），但当前 OAuth 生效中，AK/SK 暂不生效。',
+  akskTag: 'AK/SK',
+  akskClaimHint: 'AK/SK 模式下暂不支持每日签到领取（需要 OAuth 登录态）。',
   loginFailed: '登录失败，请重试',
   remoteCallbackHint: '远程部署？浏览器打不开服务器上的回调地址时，把地址栏里的完整回调地址粘贴到这里。',
   remoteCallbackLabel: '回调地址',
@@ -546,7 +575,7 @@ export const en: CodeArtsSettingsKey = {
   statusSignedOut: 'Not signed in',
   statusExpired: 'Credential expired',
   descSignedIn: 'Credential is ready. Checked models show up in the model picker.',
-  descSignedOut: 'Sign in with your Huawei Cloud account, or paste a CodeArts cloud_dragon_token.',
+  descSignedOut: 'Sign in with your Huawei Cloud account (preferred), or enter an AK/SK below (saved locally; OAuth takes priority).',
   statusLoading: 'Loading…',
   statusUnavailable: 'Status unavailable',
   descLoading: 'Reading accounts, models and usage…',
@@ -603,6 +632,20 @@ export const en: CodeArtsSettingsKey = {
   signingIn: 'Signing in… (finish authorization in your browser)',
   openManually: 'If it did not open automatically, visit:',
   manualToken: 'Paste token manually (fallback)',
+  akskLogin: 'Use AK/SK sign-in (saved locally)',
+  akskToolbarAdd: 'Enter AK/SK',
+  akskAccessKeyLabel: 'Access Key (AK)',
+  akskAccessKeyPlaceholder: 'Huawei Cloud Access Key Id',
+  akskSecretKeyLabel: 'Secret Key (SK)',
+  akskSecretKeyPlaceholder: 'Huawei Cloud Secret Access Key',
+  akskSecurityTokenLabel: 'Security Token (optional)',
+  akskSecurityTokenPlaceholder: 'Only needed for temporary AK/SK',
+  akskSave: 'Save AK/SK',
+  akskClear: 'Clear AK/SK',
+  akskActiveHint: 'Using the locally saved AK/SK. Signing in with a Huawei Cloud account switches to OAuth automatically (OAuth takes priority).',
+  akskInactiveHint: 'Local AK/SK ({ak}) is saved, but OAuth is currently active so AK/SK is not in effect.',
+  akskTag: 'AK/SK',
+  akskClaimHint: 'Daily check-in claims are unavailable in AK/SK mode (an OAuth session is required).',
   loginFailed: 'Sign-in failed, please retry',
   remoteCallbackHint: 'Remote deployment? If the browser cannot reach the callback on the server, paste the full callback URL from its address bar here.',
   remoteCallbackLabel: 'Callback URL',

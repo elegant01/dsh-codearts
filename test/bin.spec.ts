@@ -103,7 +103,7 @@ describe('status', () => {
     const doc = JSON.parse(res.stdout) as { signedIn: boolean; signable: boolean; schemaVersion: number; models?: unknown[] }
     expect(doc.signedIn).toBe(true)
     expect(doc.signable).toBe(true)
-    expect(doc.schemaVersion).toBe(6)
+    expect(doc.schemaVersion).toBe(7)
     // schemaVersion 6 起没有 models：CLI 不缓存目录，也不拿参数表冒充上游给的模型。
     expect(doc.models).toBeUndefined()
   })
@@ -208,7 +208,7 @@ describe('models', () => {
     const doc = JSON.parse(res.stdout) as { discovered: boolean; reason: string; models: unknown[]; schemaVersion: number }
     expect(doc.discovered).toBe(false)
     expect(doc.reason).toBe('not signed in')
-    expect(doc.schemaVersion).toBe(6)
+    expect(doc.schemaVersion).toBe(7)
     expect(doc.models).toEqual([])
   })
 })
@@ -233,7 +233,7 @@ describe('usage', () => {
     expect(doc.today.requests).toBe(0)
     expect(doc.allTime.requests).toBe(0)
     expect(doc.days).toBe(0)
-    expect(doc.schemaVersion).toBe(6)
+    expect(doc.schemaVersion).toBe(7)
   })
 })
 

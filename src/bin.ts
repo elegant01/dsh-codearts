@@ -33,22 +33,31 @@
  */
 
 import { existsSync, statSync } from 'node:fs'
-import { codeartsAccountsPath, CodeArtsAccountStore, type CodeArtsAccountSummary } from './auth.ts'
+import { AKSK_ACCOUNT_ID, codeartsAccountsPath, CodeArtsAccountStore, type CodeArtsAccountSummary } from './auth.ts'
 import { FALLBACK_CODEARTS_MODELS, isBenefitModel } from './catalog.ts'
 import { discoverModels } from './discovery.ts'
 import { fetchCallerIdentity } from './upstream.ts'
 import { CodeArtsUsageTracker, codeartsUsagePath } from './usage.ts'
 import { CODEARTS_VERSION } from './version.ts'
 
-/** Bumped when a `--json` document changes shape (5: identity backfill). */
-const JSON_SCHEMA_VERSION = 6
+/** Bumped when a `--json` document changes shape (7: authMode + local AK/SK). */
+const JSON_SCHEMA_VERSION = 7
 
 type Action = 'doctor' | 'identity' | 'logout' | 'models' | 'status' | 'usage'
+
+interface AkskStatusOut {
+  configured: boolean
+  active: boolean
+  accessKeyIdMasked?: string
+  label?: string
+}
 
 interface StatusOut {
   schemaVersion: number
   version: string
   signedIn: boolean
+  authMode: 'oauth' | 'aksk' | 'none'
+  aksk: AkskStatusOut
   label?: string
   storedAt?: number
   /** ISO expiry of the STS credential, when known. */
@@ -69,6 +78,8 @@ interface DoctorOut {
   authPath: string
   authFileExists: boolean
   signedIn: boolean
+  authMode: 'oauth' | 'aksk' | 'none'
+  aksk: AkskStatusOut
   /** The stored credential carries AK/SK, so SDK-HMAC signing is possible. */
   signable: boolean
   accounts: readonly CodeArtsAccountSummary[]
@@ -104,12 +115,17 @@ function store(): CodeArtsAccountStore {
 }
 
 async function status(jsonOutput: boolean): Promise<number> {
-  const accounts = await store().list()
-  const cred = await store().current()
+  const accountsStore = store()
+  const accounts = await accountsStore.list()
+  const cred = await accountsStore.current()
+  const authMode = await accountsStore.authMode()
+  const aksk = await accountsStore.akskStatus()
   const out: StatusOut = {
     schemaVersion: JSON_SCHEMA_VERSION,
     version: CODEARTS_VERSION,
     signedIn: accounts.length > 0,
+    authMode,
+    aksk,
     signable: accounts.some(account => account.signable),
     accounts,
     // 目录不在 CLI 侧缓存，也不拿参数表冒充「可用模型」：schemaVersion 6 起这个字段
@@ -128,8 +144,11 @@ async function status(jsonOutput: boolean): Promise<number> {
   }
 
   if (out.signedIn) {
-    process.stdout.write(`signed in — ${accounts.length} account${accounts.length === 1 ? '' : 's'}:\n`)
+    process.stdout.write(`signed in — ${accounts.length} account${accounts.length === 1 ? '' : 's'} (mode: ${authMode}):\n`)
     for (const account of accounts) process.stdout.write(`  - ${describeAccount(account)}\n`)
+    if (aksk.configured && !aksk.active) {
+      process.stdout.write(`  note: local AK/SK is saved (${aksk.accessKeyIdMasked ?? '****'}) but OAuth takes priority\n`)
+    }
     if (!out.signable) {
       process.stdout.write('warning: no account carries AK/SK, so requests cannot be signed and chats will be rejected\n')
     }
@@ -275,7 +294,8 @@ async function usage(jsonOutput: boolean): Promise<number> {
  */
 async function identity(jsonOutput: boolean, fix: boolean): Promise<number> {
   const accounts = await store()
-  const ids = await accounts.ids()
+  // AK/SK 是本地静态凭证，没有可探测的上游身份/续期条目，跳过。
+  const ids = (await accounts.ids()).filter(id => id !== AKSK_ACCOUNT_ID)
   if (ids.length === 0) {
     if (jsonOutput) {
       process.stdout.write(JSON.stringify({
@@ -359,7 +379,10 @@ async function identity(jsonOutput: boolean, fix: boolean): Promise<number> {
 async function doctor(jsonOutput: boolean): Promise<number> {
   const accountsPath = codeartsAccountsPath()
   const exists = existsSync(accountsPath)
-  const accounts = await store().list()
+  const accountsStore = store()
+  const accounts = await accountsStore.list()
+  const authMode = await accountsStore.authMode()
+  const aksk = await accountsStore.akskStatus()
   const signable = accounts.some(account => account.signable)
 
   const hints: string[] = []
@@ -386,6 +409,8 @@ async function doctor(jsonOutput: boolean): Promise<number> {
     authPath: accountsPath,
     authFileExists: exists,
     signedIn: accounts.length > 0,
+    authMode,
+    aksk,
     signable,
     accounts,
     hints,
@@ -401,6 +426,7 @@ async function doctor(jsonOutput: boolean): Promise<number> {
   process.stdout.write(`  file exists : ${out.authFileExists ? 'yes' : 'no'}${exists ? ` (${statSync(accountsPath).size} bytes)` : ''}\n`)
   process.stdout.write(`  accounts    : ${accounts.length}\n`)
   for (const account of accounts) process.stdout.write(`    - ${describeAccount(account)}\n`)
+  process.stdout.write(`  auth mode   : ${authMode}${aksk.configured ? ` (local AK/SK ${aksk.accessKeyIdMasked ?? '****'}${aksk.active ? '' : ', inactive while OAuth is signed in'})` : ''}\n`)
   process.stdout.write(`  signable    : ${out.signable ? 'yes (AK/SK present)' : 'no (no AK/SK)'}\n`)
   if (hints.length === 0) {
     process.stdout.write('no issues found\n')

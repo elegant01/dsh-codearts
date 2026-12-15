@@ -13,7 +13,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { CodeArtsAccountStore, CodeArtsAccountSummary } from './auth.ts'
-import { MANUAL_ACCOUNT_ID, credentialFromOAuth } from './auth.ts'
+import { AKSK_ACCOUNT_ID, MANUAL_ACCOUNT_ID, credentialFromOAuth } from './auth.ts'
 import { DEFAULT_MAX_CONCURRENT, type AccountRuntime } from './account-pool.ts'
 import type { CodeArtsCatalog, CodeArtsModelInfo } from './catalog.ts'
 import type { CodeArtsCreditSnapshot, CodeArtsCreditState } from './credits.ts'
@@ -73,6 +73,8 @@ export const CODEARTS_MAX_TOKENS_PATH = '/api/codearts/max-tokens'
  */
 export const CODEARTS_CONCURRENCY_PATH = '/api/codearts/concurrency'
 export const CODEARTS_TOKEN_PATH = '/api/codearts/token'
+/** POST/DELETE /api/codearts/aksk — 设置界面输入/清除本地 AK/SK（0600 落盘）。 */
+export const CODEARTS_AKSK_PATH = '/api/codearts/aksk'
 export const CODEARTS_LOGIN_PATH = '/api/codearts/login'
 export const CODEARTS_LOGIN_STATUS_PATH = '/api/codearts/login/status'
 /** POST /api/codearts/login/callback?url=<sessionUrl> — 远程部署时粘贴回调地址（issue #26）。 */
@@ -384,6 +386,15 @@ export interface CodeArtsWebStatus {
   status: 'signed-in' | 'signed-out' | 'expired'
   label?: string
   storedAt?: number
+  /** 当前生效认证来源：OAuth 优先，其次本地保存的 AK/SK。 */
+  authMode?: 'oauth' | 'aksk' | 'none'
+  /** 本地保存的 AK/SK 状态（永远不包含 SK）。 */
+  aksk?: {
+    configured: boolean
+    active: boolean
+    accessKeyIdMasked?: string
+    label?: string
+  }
   models: readonly CodeArtsWebModelBadge[]
   /** 已存账号。多个账号时会自动轮转，某个号忙就换下一个。 */
   accounts: readonly CodeArtsAccountSummary[]
@@ -942,15 +953,19 @@ async function buildStatus(deps: CodeArtsStatusRouteOptions, force = false): Pro
   // 否则用户只看到每条消息一句「本轮运行失败」。
   const piAi = await probePiAiCompat()
   const compat = piAi === undefined ? {} : { piAiError: piAi }
+  const authMode = await deps.store.authMode()
+  const aksk = await deps.store.akskStatus()
+  const auth = { authMode, aksk }
 
   if (accounts.length === 0 || cred === undefined) {
-    return { status: 'signed-out', models, accounts, usage, ...dock, ...keeperView, ...compat }
+    return { status: 'signed-out', ...auth, models, accounts, usage, ...dock, ...keeperView, ...compat }
   }
   // 只要还有**任意一个**账号能用就算登录中 —— 别的号过期了不影响轮转。
   const usable = accounts.some(accountUsable)
   const identity = {
     ...cred.label === undefined ? {} : { label: cred.label },
     ...cred.storedAt === undefined ? {} : { storedAt: cred.storedAt },
+    ...auth,
     models,
     accounts,
     usage,
@@ -1425,6 +1440,62 @@ function concurrencyHandler(deps: CodeArtsStatusRouteOptions) {
   }
 }
 
+/**
+ * POST /api/codearts/aksk { accessKeyId, secretAccessKey, securityToken?, label? }
+ * DELETE /api/codearts/aksk — 保存/清除本地 AK/SK（0600 落盘，SK 永不回传）。
+ */
+function akskHandler(deps: CodeArtsStatusRouteOptions) {
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (req.method !== 'POST' && req.method !== 'DELETE') {
+      json(res, 405, { error: 'method not allowed' })
+      return
+    }
+    // 写入/删除凭据：与 /token 一致，Host + Origin 双校验，挡 DNS-rebinding。
+    if (!loopbackRequest(req)) {
+      json(res, 403, { error: 'request-not-trusted' })
+      return
+    }
+    try {
+      if (req.method === 'DELETE') {
+        await deps.store.clearAksk()
+        json(res, 200, await buildStatus(deps))
+        return
+      }
+      const type = req.headers['content-type']
+      if (typeof type !== 'string' || !type.trim().toLowerCase().startsWith('application/json')) {
+        json(res, 415, { error: 'content-type must be application/json' })
+        return
+      }
+      const body = JSON.parse(await readBody(req)) as {
+        accessKeyId?: unknown
+        secretAccessKey?: unknown
+        securityToken?: unknown
+        label?: unknown
+      }
+      const accessKeyId = typeof body.accessKeyId === 'string' ? body.accessKeyId.trim() : ''
+      const secretAccessKey = typeof body.secretAccessKey === 'string' ? body.secretAccessKey.trim() : ''
+      if (accessKeyId === '' || secretAccessKey === '') {
+        json(res, 400, { error: 'expected {"accessKeyId": string, "secretAccessKey": string}' })
+        return
+      }
+      const securityToken = typeof body.securityToken === 'string' && body.securityToken.trim() !== ''
+        ? body.securityToken.trim()
+        : undefined
+      const label = typeof body.label === 'string' && body.label.trim() !== ''
+        ? body.label.trim()
+        : undefined
+      await deps.store.setAksk(accessKeyId, secretAccessKey, {
+        ...(securityToken === undefined ? {} : { securityToken }),
+        ...(label === undefined ? {} : { label }),
+      })
+      deps.reviveAccount?.(AKSK_ACCOUNT_ID)
+      json(res, 200, await buildStatus(deps))
+    } catch (error: unknown) {
+      json(res, 500, { error: safeMessage(error) })
+    }
+  }
+}
+
 /** POST /api/codearts/token { token, label? } — store a pasted token. */
 function tokenPostHandler(deps: CodeArtsStatusRouteOptions) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -1808,6 +1879,11 @@ export function registerCodeArtsStatusRoute(ctx: Context, deps: CodeArtsStatusRo
       path: CODEARTS_TOKEN_PATH,
       handler: tokenHandler(deps),
     })
+    const disposeAksk = ctx.webServer.register({
+      kind: 'exact',
+      path: CODEARTS_AKSK_PATH,
+      handler: akskHandler(deps),
+    })
     const disposeLoginStart = ctx.webServer.register({
       kind: 'exact',
       path: CODEARTS_LOGIN_PATH,
@@ -1876,6 +1952,7 @@ export function registerCodeArtsStatusRoute(ctx: Context, deps: CodeArtsStatusRo
       disposeMaxTokens()
       disposeConcurrency()
       disposeToken()
+      disposeAksk()
       disposeLoginStart()
       disposeLoginStatus()
       disposeLoginCallback()
