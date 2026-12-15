@@ -157,6 +157,24 @@ function encryptedSse(key: SessionKey, frames: readonly string[]): string {
   return frames.map((frame, index) => encryptedFrame(key, frame, index)).join('\n\n') + '\n\n'
 }
 
+function plainSse(): Response {
+  return new Response([
+    'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"明文回退"},"finish_reason":null}]}',
+    'data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+    'data: [DONE]',
+    '',
+  ].join('\n\n'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+function keyExchangeResponse(): Response {
+  const ecdh = createECDH('prime256v1')
+  return new Response(JSON.stringify({
+    serverPublicKey: ecdh.generateKeys().toString('base64'),
+    keyId: 'k-fallback',
+    expiresIn: 600,
+  }), { status: 200, headers: { 'content-type': 'application/json' } })
+}
+
 let shim: CodeArtsShim | undefined
 
 beforeEach(() => {
@@ -260,6 +278,89 @@ describe('transport encryption through the shim (both protocols)', () => {
       expect(headers['x-encrypt-algo']).toBeUndefined()
       expect(headers.authorization).toMatch(/^SDK-HMAC-SHA256 /)
     }
+  })
+
+  it('retries signed plaintext when upstream rejects the encrypted request', async () => {
+    let keyExchanges = 0
+    const chats: { contentType?: string; encryptAlgo?: string; authorization?: string }[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: { headers?: Record<string, string> }) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/security/key-exchange')) {
+        keyExchanges += 1
+        return keyExchangeResponse()
+      }
+      const headers = init?.headers ?? {}
+      chats.push({
+        contentType: headers['content-type'],
+        encryptAlgo: headers['x-encrypt-algo'],
+        authorization: headers.authorization,
+      })
+      return headers['content-type'] === 'application/octet-stream'
+        ? new Response('{"error_code":"ENCRYPT_KEY_EXPIRED"}', { status: 400 })
+        : plainSse()
+    }))
+    shim = createCodeArtsShim({
+      store: {
+        ids: async () => ['acct'],
+        pausedIds: async () => [],
+        pinnedIds: async () => [],
+        resolve: async () => ({ token: 'sts', accessKeyId: 'AKID-E2E', secretAccessKey: 'SK-E2E', securityToken: 'sts' }),
+        forceRefresh: async () => undefined,
+      } as never,
+      catalog: { current: () => CATALOG } as never,
+      transportEncrypt: () => true,
+    })
+    await shim.ready
+    const port = Number(new URL(shim.baseUrl()).port)
+    const res = await raw(port, '/v1/chat/completions', { authorization: `Bearer ${shim.token()}` }, {
+      model: 'GLM-5.2',
+      stream: true,
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+    expect(res.status).toBe(200)
+    expect(res.text).toContain('明文回退')
+    expect(keyExchanges).toBe(1)
+    expect(chats).toHaveLength(2)
+    expect(chats[0]).toMatchObject({ contentType: 'application/octet-stream', encryptAlgo: 'sm4-gcm' })
+    expect(chats[1]?.contentType).toBe('application/json')
+    expect(chats[1]?.encryptAlgo).toBeUndefined()
+    expect(chats[1]?.authorization).toMatch(/^SDK-HMAC-SHA256 /)
+  })
+
+  it('falls back to plaintext when the key exchange itself fails', async () => {
+    let keyExchanges = 0
+    const chatTypes: (string | undefined)[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: { headers?: Record<string, string> }) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/security/key-exchange')) {
+        keyExchanges += 1
+        return new Response('key exchange unavailable', { status: 500 })
+      }
+      chatTypes.push(init?.headers?.['content-type'])
+      return plainSse()
+    }))
+    shim = createCodeArtsShim({
+      store: {
+        ids: async () => ['acct'],
+        pausedIds: async () => [],
+        pinnedIds: async () => [],
+        resolve: async () => ({ token: 'sts', accessKeyId: 'AKID-E2E', secretAccessKey: 'SK-E2E', securityToken: 'sts' }),
+        forceRefresh: async () => undefined,
+      } as never,
+      catalog: { current: () => CATALOG } as never,
+      transportEncrypt: () => true,
+    })
+    await shim.ready
+    const port = Number(new URL(shim.baseUrl()).port)
+    const res = await raw(port, '/v1/chat/completions', { authorization: `Bearer ${shim.token()}` }, {
+      model: 'GLM-5.2',
+      stream: true,
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+    expect(res.status).toBe(200)
+    expect(res.text).toContain('明文回退')
+    expect(keyExchanges).toBe(1)
+    expect(chatTypes).toEqual(['application/json'])
   })
 
   it('encrypts OpenAI and Anthropic requests and decrypts both response streams', async () => {
