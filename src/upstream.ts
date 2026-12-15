@@ -18,6 +18,7 @@ import { networkInterfaces } from 'node:os'
 import { Readable } from 'node:stream'
 import { signRequest, type SignCredential } from './signer.ts'
 import { normalizeOpenAIChatBody } from './normalize.ts'
+import { CODEARTS_VERSION } from './version.ts'
 import {
   decryptResponseStream,
   encryptChatBody,
@@ -1275,6 +1276,9 @@ export async function chatStream(
       req.headers.set('is_confidential', 'false')
       if (benefit) req.headers.set('maas_type', 'benefit')
     }
+    // Set after signing in both modes, matching the reference client: user-agent
+    // is telemetry, not part of the SDK-HMAC canonical request.
+    req.headers.set('user-agent', `dsh-codearts/${CODEARTS_VERSION}`)
     return dispatch(req, payload, signal)
   }
 

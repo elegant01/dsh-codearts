@@ -31,7 +31,10 @@
   避免客户端一直转圈或重试。
 - **CLI 26.11.33 风控/追踪头**：聊天请求补齐 `x-ot-trace-id`、`x-ot-span-id`、
   `x-snap-traceid`、session/affinity、plugin/ide 版本、`client-ip`、`user-msg-id`、
-  `created-time`、`model-id/name` 等官方客户端头；明文模式计入签名，加密模式在签名后追加。
+  `created-time`、`model-id/name` 等官方客户端头，并设置独立 `user-agent`；明文模式
+  风险头计入签名，加密模式在签名后追加，`user-agent` 两模式均在签名后设置。
+- **命令行 OAuth 登录**：新增 `dsh-codearts login`，打印授权地址并等待本机回调，
+  成功后把凭证写入账号文档；无图形界面时也能登录（远程粘贴回调仍走卡片链路）。
 - **直连网络策略**：检测到代理环境变量时设置 `NO_PROXY=*`，避免本地代理重置 TLS 握手；
   两条协议的连接失败都给出 DNS/拒绝/超时/TLS/中断的可读提示。OpenAI 429 响应补
   `Retry-After: 1`，上下文超限错误带上目录窗口值。

@@ -87,6 +87,7 @@ browser by `dsh-client-hmr`.
 ## CLI
 
 ```sh
+dsh plugin --profile <profile> exec dsh-codearts login             # OAuth sign-in from the CLI (prints the URL)
 dsh plugin --profile <profile> exec dsh-codearts status [--json]   # sign-in state + seed model list
 dsh plugin --profile <profile> exec dsh-codearts models [--json]   # discover the account's real models
 dsh plugin --profile <profile> exec dsh-codearts usage [--json]    # local usage ledger (not account quota)

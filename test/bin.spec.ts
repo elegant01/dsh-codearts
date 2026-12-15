@@ -183,7 +183,7 @@ describe('argument handling', () => {
   it('rejects an unknown action', async () => {
     const res = await cli(home, ['frobnicate'])
     expect(res.code).toBe(2)
-    expect(res.stderr).toContain('expected doctor, identity, logout, models, status, or usage')
+    expect(res.stderr).toContain('expected doctor, identity, login, logout, models, status, or usage')
   })
 
   it('rejects an unknown flag', async () => {

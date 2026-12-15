@@ -158,6 +158,7 @@ describe('outbound requests never carry a Request object', () => {
     expect(headers['created-time']).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
     expect(headers['model-id']).toBe('GLM-5.2')
     expect(headers['model-name']).toBe('GLM-5.2')
+    expect(headers['user-agent']).toMatch(/^dsh-codearts\//)
     // Plaintext mode: these headers are part of the signed request.
     expect(headers.authorization).toMatch(/^SDK-HMAC-SHA256 /)
   })

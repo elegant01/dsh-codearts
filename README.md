@@ -47,6 +47,7 @@ node scripts/deploy.mjs [profileDir]     # profileDir 默认 <用户目录>/.dsh
 ## 命令行
 
 ```sh
+dsh plugin --profile <profile> exec dsh-codearts login             # 命令行 OAuth 登录（打印授权地址）
 dsh plugin --profile <profile> exec dsh-codearts status [--json]   # 登录状态与种子模型清单
 dsh plugin --profile <profile> exec dsh-codearts models [--json]   # 向上游发现当前账号的真实模型
 dsh plugin --profile <profile> exec dsh-codearts usage [--json]    # 本机用量账本（非账号额度）
