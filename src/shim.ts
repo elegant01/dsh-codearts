@@ -55,6 +55,19 @@ import {
 import { hostIsLoopback, originIsLoopback } from './loopback.ts'
 import type { CodeArtsQueueGate } from './queue.ts'
 import type { CodeArtsUsageTracker } from './usage.ts'
+import {
+  AnthropicStreamEncoder,
+  anthropicToOpenaiChat,
+  formatSse,
+  openaiChatToAnthropic,
+  type AnthropicRequest,
+  type OpenAIChatResponse,
+  type OpenAIChatStreamChunk,
+  type OpenAIChatUsage,
+} from './anthropic-transform.ts'
+import { normalizeOpenAIChatBody } from './normalize.ts'
+import { applyVisionRouting, DEFAULT_VISION_MODEL } from './vision-routing.ts'
+import { describeNetworkError } from './network-error.ts'
 
 export interface ShimLogger {
   warn(...args: unknown[]): void
@@ -113,6 +126,26 @@ export interface CodeArtsShimOptions {
    * 用户在设置里改完，下一句话就该用新值，不必等下一轮模型发现。
    */
   contextWindowOverrides?: () => Readonly<Record<string, number>> | undefined
+  /** Anthropic 协议下未知模型名映射到的默认模型（缺省 glm-5.3-flash）。 */
+  anthropicModel?: () => string | undefined
+  /** 文本模型带新图片时回落的视觉模型（缺省 glm-5.3-flash）。 */
+  visionModel?: () => string | undefined
+}
+
+export const DEFAULT_ANTHROPIC_MODEL = 'glm-5.3-flash'
+
+type ProtocolKind = 'openai' | 'anthropic'
+
+interface ChatProtocolOptions {
+  kind: ProtocolKind
+  /** Anthropic 请求的原始模型名，作为 message_start.model 回显（对齐参考项目）。 */
+  requestedModel?: string
+  /** Anthropic 客户端的 stream 标志；false 时聚合成单个 JSON 响应。 */
+  stream: boolean
+  /** 请求开始时间（TTFT 起点），缺省用 handleChat 进入时刻。 */
+  requestStartedAt?: number
+  /** Unsigned headers forwarded from the inbound request (e.g. anthropic-version). */
+  upstreamHeaders?: Readonly<Record<string, string>>
 }
 
 const REQUEST_BODY_LIMIT = 64 * 1024 * 1024
@@ -141,6 +174,54 @@ function writeJson(res: ServerResponse, status: number, body: unknown): void {
 
 function writeOpenAIError(res: ServerResponse, status: number, kind: string, message: string): void {
   writeJson(res, status, { error: { message, type: kind, code: kind } })
+}
+
+/** Anthropic error type for an HTTP status / internal kind. */
+function anthropicErrorType(status: number, kind: string): string {
+  if (kind === 'unauthorized' || kind === 'session_dead' || kind === 'iam_stale' || kind === 'not_signed_in') {
+    return 'authentication_error'
+  }
+  if (status === 401 || status === 403) return 'authentication_error'
+  if (status === 429 || kind === 'soft_rate' || kind === 'gate_rate' || kind === 'queued') {
+    return 'rate_limit_error'
+  }
+  if (status === 400 || status === 402 || status === 404 || status === 415 || kind === 'client' || kind === 'context_overflow') {
+    return 'invalid_request_error'
+  }
+  if (status === 502 || status === 503 || status >= 500) return 'api_error'
+  return 'api_error'
+}
+
+/** Anthropic 形态的 JSON 错误：`{type:"error", error:{type, message}}`。 */
+function writeAnthropicError(res: ServerResponse, status: number, kind: string, message: string): void {
+  if (res.headersSent) {
+    if (!res.writableEnded) res.end()
+    return
+  }
+  const payload = JSON.stringify({
+    type: 'error',
+    error: { type: anthropicErrorType(status, kind), message },
+  })
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(payload),
+    ...(status === 429 ? { 'Retry-After': '1' } : {}),
+  })
+  res.end(payload)
+}
+
+function writeProtocolError(kind: ProtocolKind, res: ServerResponse, status: number, errorKind: string, message: string): void {
+  if (kind === 'anthropic') writeAnthropicError(res, status, errorKind, message)
+  else writeOpenAIError(res, status, errorKind, message)
+}
+
+function sseHeaders(): Record<string, string> {
+  return {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  }
 }
 
 /**
@@ -411,16 +492,22 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
 
   const SHARED_SECRET = randomBytes(32).toString('base64url')
 
-  function bearerOk(req: IncomingMessage): boolean {
-    const header = req.headers.authorization
-    if (typeof header !== 'string') return false
-    const match = /^Bearer\s+(.+)$/i.exec(header.trim())
-    if (match === null) return false
-    const presented = match[1] as string
+  function matchesSecret(presented: string): boolean {
     const a = Buffer.from(presented)
     const b = Buffer.from(SHARED_SECRET)
     if (a.length !== b.length) return false
     return timingSafeEqual(a, b)
+  }
+
+  function credentialOk(req: IncomingMessage): boolean {
+    const header = req.headers.authorization
+    if (typeof header === 'string') {
+      const match = /^Bearer\s+(.+)$/i.exec(header.trim())
+      if (match !== null && matchesSecret(match[1] as string)) return true
+    }
+    const apiKey = req.headers['x-api-key']
+    if (typeof apiKey === 'string' && apiKey.trim() !== '' && matchesSecret(apiKey.trim())) return true
+    return false
   }
 
   const server: Server = createServer((req, res) => {
@@ -441,25 +528,32 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = req.url ?? '/'
+    const pathname = url.split('?')[0] ?? '/'
+    const isAnthropicPath =
+      pathname === '/anthropic/v1/messages' ||
+      pathname === '/anthropic/v1/messages/' ||
+      pathname === '/v1/messages' ||
+      pathname === '/v1/messages/'
+    const protocolKind: ProtocolKind = isAnthropicPath ? 'anthropic' : 'openai'
     try {
       if (!hostIsLoopback(req.headers.host)) {
-        writeOpenAIError(res, 403, 'host_not_allowed', 'Host header must name the loopback interface')
+        writeProtocolError(protocolKind, res, 403, 'host_not_allowed', 'Host header must name the loopback interface')
         return
       }
       if (!originIsLoopback(req.headers.origin)) {
-        writeOpenAIError(res, 403, 'origin_not_allowed', 'Origin must be a loopback origin')
+        writeProtocolError(protocolKind, res, 403, 'origin_not_allowed', 'Origin must be a loopback origin')
         return
       }
-      if (!bearerOk(req)) {
-        writeOpenAIError(res, 401, 'unauthorized', 'missing or invalid Authorization bearer')
+      if (!credentialOk(req)) {
+        writeProtocolError(protocolKind, res, 401, 'unauthorized', 'missing or invalid API key / Authorization bearer')
         return
       }
-      const url = req.url ?? '/'
-      if (req.method === 'GET' && (url === '/healthz' || url === '/healthz/')) {
+      if (req.method === 'GET' && (pathname === '/healthz' || pathname === '/healthz/')) {
         writeJson(res, 200, { ok: true })
         return
       }
-      if (req.method === 'GET' && (url === '/v1/models' || url === '/v1/models/')) {
+      if (req.method === 'GET' && (pathname === '/v1/models' || pathname === '/v1/models/')) {
         writeJson(res, 200, {
           object: 'list',
           data: catalog.current().map(model => ({
@@ -471,14 +565,18 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
         })
         return
       }
-      if (req.method === 'POST' && (url === '/v1/chat/completions' || url === '/v1/chat/completions/')) {
+      if (req.method === 'POST' && (pathname === '/v1/chat/completions' || pathname === '/v1/chat/completions/')) {
         await chatCompletions(req, res)
         return
       }
-      writeOpenAIError(res, 404, 'not_found', `no such route: ${req.method} ${url}`)
+      if (req.method === 'POST' && isAnthropicPath) {
+        await anthropicMessages(req, res)
+        return
+      }
+      writeProtocolError(protocolKind, res, 404, 'not_found', `no such route: ${req.method} ${url}`)
     } catch (error: unknown) {
       if (!res.headersSent) {
-        writeOpenAIError(res, 500, 'internal', String(error))
+        writeProtocolError(protocolKind, res, 500, 'internal', String(error))
       } else {
         res.end()
       }
@@ -521,9 +619,10 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     raw: string,
     contextWindow: number,
     signal: AbortSignal,
+    extraHeaders?: Readonly<Record<string, string>>,
   ): Promise<{ prepared: PreparedChatBody; result: ChatResult; head?: Uint8Array }> {
     for (let heal = 0; ; heal += 1) {
-      const prepared = prepareChatBody(raw, contextWindow)
+      const prepared = prepareChatBody(raw, contextWindow, extraHeaders)
       if (prepared.error !== undefined) {
         return { prepared, result: { ok: false, kind: 'client', status: 400, message: prepared.error } }
       }
@@ -656,12 +755,13 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     contextWindow: number,
     signal: AbortSignal,
     untilAt: number,
+    extraHeaders?: Readonly<Record<string, string>>,
   ): Promise<{ prepared: PreparedChatBody; result: ChatResult; head?: Uint8Array; waitedMs: number }> {
     const started = Date.now()
     let gap = CAP_RETRY_GAP
     let queueGap = queueRetryGapMs
     for (;;) {
-      const opened = await openWithCeilingHeal(credential, raw, contextWindow, signal)
+      const opened = await openWithCeilingHeal(credential, raw, contextWindow, signal, extraHeaders)
       const waitedMs = Date.now() - started
       if (opened.result.ok || signal.aborted) return { ...opened, waitedMs }
       if (!isQueueableRate(opened.result)) return { ...opened, waitedMs }
@@ -689,15 +789,105 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
   }
 
   async function chatCompletions(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    /** 首字延迟的起点：从读完请求头就开始算，排队与换号的时间都算「用户等了多久」。 */
     const requestStartedAt = Date.now()
     if (!isJsonContentType(req)) {
       usage?.noteFailure('media_type')
       writeOpenAIError(res, 415, 'unsupported_media_type', 'Content-Type must be application/json')
       return
     }
-
     const raw = (await readBody(req)).toString('utf8')
+    await handleChat(raw, res, { kind: 'openai', stream: true, requestStartedAt })
+  }
+
+  /** 入站 Anthropic Messages 请求：先转成 OpenAI 请求，再走同一条转发管线。 */
+  async function anthropicMessages(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const requestStartedAt = Date.now()
+    if (!isJsonContentType(req)) {
+      usage?.noteFailure('media_type')
+      writeAnthropicError(res, 415, 'unsupported_media_type', 'Content-Type must be application/json')
+      return
+    }
+    const rawBody = (await readBody(req)).toString('utf8')
+    let parsed: AnthropicRequest
+    try {
+      const candidate: unknown = JSON.parse(rawBody)
+      if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
+        throw new Error('body must be a JSON object')
+      }
+      parsed = candidate as AnthropicRequest
+    } catch {
+      usage?.noteFailure('invalid_json')
+      writeAnthropicError(res, 400, 'invalid_request_error', 'Invalid JSON in request body')
+      return
+    }
+    if (!Array.isArray(parsed.messages)) {
+      usage?.noteFailure('invalid_request')
+      writeAnthropicError(res, 400, 'invalid_request_error', 'messages must be an array')
+      return
+    }
+    const requestedModel = typeof parsed.model === 'string' ? parsed.model : ''
+    const upstreamModel = anthropicModelFor(requestedModel)
+    const converted = anthropicToOpenaiChat({ ...parsed, model: upstreamModel })
+    const anthropicVersion = req.headers['anthropic-version']
+    const upstreamHeaders = typeof anthropicVersion === 'string' && anthropicVersion.trim() !== ''
+      ? { 'anthropic-version': anthropicVersion.trim() }
+      : undefined
+    await handleChat(JSON.stringify(converted), res, {
+      kind: 'anthropic',
+      stream: parsed.stream === true,
+      requestedModel: requestedModel || upstreamModel,
+      requestStartedAt,
+      ...(upstreamHeaders === undefined ? {} : { upstreamHeaders }),
+    })
+  }
+
+  function anthropicModelFor(requested: string): string {
+    const clean = requested.trim().replace(/^codearts\//, '')
+    if (clean !== '' && catalog.current().some(model => model.id === clean)) return clean
+    const configured = (options.anthropicModel?.() ?? '').trim().replace(/^codearts\//, '')
+    return configured || DEFAULT_ANTHROPIC_MODEL
+  }
+
+  function visionModelFor(): string {
+    const configured = (options.visionModel?.() ?? '').trim()
+    return configured || DEFAULT_VISION_MODEL
+  }
+
+  /**
+   * 归一化 + 视觉回落：对齐 opencode-codearts 的 prepareOpenAIBody。
+   * 只在内容真的变化时重新序列化，原样请求保持逐字节不变。
+   */
+  function preprocessChatBody(input: string): string {
+    let parsed: Record<string, unknown>
+    try {
+      const value: unknown = JSON.parse(input)
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) return input
+      parsed = value as Record<string, unknown>
+    } catch {
+      return input
+    }
+    let changed = false
+    let current = parsed
+    const normalized = normalizeOpenAIChatBody(current)
+    if (normalized.changed) {
+      current = normalized.body
+      changed = true
+    }
+    const routing = applyVisionRouting(current, {
+      models: catalog.current().map(model => ({ id: model.id, supportsImages: model.supportsImages })),
+      visionModel: visionModelFor(),
+      warn: message => logger?.warn(`dsh-codearts: ${message}`),
+    })
+    if (routing !== null) {
+      current = routing.body
+      changed = true
+    }
+    return changed ? JSON.stringify(current) : input
+  }
+
+  async function handleChat(rawInput: string, res: ServerResponse, protocol: ChatProtocolOptions): Promise<void> {
+    const requestStartedAt = protocol.requestStartedAt ?? Date.now()
+    const raw = preprocessChatBody(rawInput)
     // 上游对「max_tokens 太大」和「prompt 装不下」只会回同一句 "The request param is
     // invalid"。所以出口处先按该模型的 contextWindow 自己判：能压小 max_tokens 就压小，
     // 压不动了就把带数字的具体错误直接回给 DSH，别让一轮请求去换一句黑话。
@@ -708,13 +898,17 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     } catch {
       // 解析不了就交给 prepareChatBody 自己的兜底路径
     }
-    const checked = prepareChatBody(raw, contextWindow)
+    const checked = prepareChatBody(raw, contextWindow, protocol.upstreamHeaders)
     noteRequestShape(raw, checked.model)
     if (checked.error !== undefined) {
       usage?.noteFailure('context_overflow')
-      writeOpenAIError(res, 400, 'context_overflow', checked.error)
+      writeProtocolError(protocol.kind, res, 400, 'context_overflow', checked.error)
       return
     }
+    const jsonMode = protocol.kind === 'anthropic' && protocol.stream === false
+    const encoder = protocol.kind === 'anthropic'
+      ? new AnthropicStreamEncoder(protocol.requestedModel ?? checked.model)
+      : undefined
     const controller = new AbortController()
     // ⚠ 必须挂 res，不能挂 req：请求体读完的那一刻 req 就已经 close 过了（实测），
     // 在它之后才挂的 handler 永远不触发 —— 所以「停止生成」以前从来没中止过上游，
@@ -734,12 +928,12 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
       ids = all.filter(id => !paused.has(id))
     } catch (error: unknown) {
       usage?.noteFailure('not_signed_in')
-      writeOpenAIError(res, 401, 'not_signed_in', String(error))
+      writeProtocolError(protocol.kind, res, 401, 'not_signed_in', String(error))
       return
     }
     if (ids.length === 0) {
       usage?.noteFailure('not_signed_in')
-      writeOpenAIError(res, 401, 'not_signed_in', 'no CodeArts account stored; sign in from the CodeArts settings card')
+      writeProtocolError(protocol.kind, res, 401, 'not_signed_in', 'no CodeArts account stored; sign in from the CodeArts settings card')
       return
     }
     pool.sync(ids)
@@ -802,7 +996,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
             if (controller.signal.aborted) return
             if (gate.kind !== 'working') debug?.(`queue ${gate.kind} req=${requestTag} ${id}`)
           }
-          const opened = await openWithCeilingHeal(credential, raw, contextWindow, controller.signal)
+          const opened = await openWithCeilingHeal(credential, raw, contextWindow, controller.signal, protocol.upstreamHeaders)
           const { prepared, result } = opened
           // 用户点「停止生成」时这次上游调用会以 AbortError 失败。那**不是账号故障**，
           // 必须在这里就返回：放它落到下面的分类里，每打断一次就会把这个账号冷却 30 秒，
@@ -814,7 +1008,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
           if (result.ok) {
             pool.noteSuccess(id)
             serverStreaks.delete(id)
-            await pipeToResponse(res, result.stream, controller.signal, { accountId: id, model: prepared.model, startedAt: requestStartedAt }, opened.head)
+            await pipeToResponse(res, result.stream, controller.signal, { accountId: id, model: prepared.model, startedAt: requestStartedAt }, opened.head, protocol)
             return
           }
           lastKind = result.kind
@@ -922,8 +1116,8 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
         // 等待会吃掉宿主 90 秒空闲死线的预算：等 50 秒后，大上下文请求的首 token
         // 只剩约 40 秒，整单死于 idle timeout（issue #24）。先开流、每 20 秒发一个
         // 空 delta —— 宿主只认可解析的流事件，空帧把死线续上，首 token 拿回完整预算。
-        const heartbeat = startHeartbeat(checked.model)
-        streamStarted = true
+        const heartbeat = startHeartbeat(protocol.kind, checked.model, !jsonMode)
+        if (!jsonMode) streamStarted = true
         const coolingSince = Date.now()
         debug?.(`cooldown wait start req=${requestTag} thawIn=${thawIn}ms waited=${cooldownWaitedMs}ms`)
         const thawed = await pool.waitForCooldownEnd(thawIn, controller.signal)
@@ -968,7 +1162,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
         try {
           const credential = await store.resolve(queueAccount)
           if (credential !== undefined) {
-            const opened = await openStream(credential, raw, contextWindow, controller.signal, rotateDeadline)
+            const opened = await openStream(credential, raw, contextWindow, controller.signal, rotateDeadline, protocol.upstreamHeaders)
             const { result } = opened
             queueWaitedMs = opened.waitedMs
             // 同上：客户端主动中止不算账号故障，不要拿它去回写池状态。
@@ -983,7 +1177,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
               pool.noteCapRelease(queueAccount)
               pool.noteSuccess(queueAccount)
               serverStreaks.delete(queueAccount)
-              await pipeToResponse(res, result.stream, controller.signal, { accountId: queueAccount, model: opened.prepared.model, startedAt: requestStartedAt }, opened.head)
+              await pipeToResponse(res, result.stream, controller.signal, { accountId: queueAccount, model: opened.prepared.model, startedAt: requestStartedAt }, opened.head, protocol)
               return
             }
             lastKind = result.kind
@@ -1001,11 +1195,13 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
       const none = noAccountError(pool.list(), pool.pausedIds())
       usage?.noteFailure(none.kind)
       if (streamStarted) failStream(res, none.message, none.kind)
-      else writeOpenAIError(res, none.status, none.kind, none.message)
+      else writeProtocolError(protocol.kind, res, none.status, none.kind, none.message)
       return
     }
     // 排队等过就明说等过多久：否则用户不知道插件已经努力过，只会觉得「又失败了」。
-    const explanation = upstreamErrorMessage(lastMessage, lastStatus)
+    const explanation = protocol.kind === 'anthropic'
+      ? (describeNetworkError({ message: lastMessage }) ?? upstreamErrorMessage(lastMessage, lastStatus))
+      : upstreamErrorMessage(lastMessage, lastStatus)
     const waits: string[] = []
     if (queueWaitedMs >= 1_000) waits.push(`排队重试 ${Math.round(queueWaitedMs / 1000)} 秒`)
     if (localSlotWaitedMs >= 1_000) waits.push(`等本地槽位 ${Math.round(localSlotWaitedMs / 1000)} 秒`)
@@ -1014,7 +1210,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     const failedKind = isQueueRejectText(lastMessage) ? 'queued' : lastKind
     usage?.noteFailure(failedKind, lastAccountId)
     if (streamStarted) failStream(res, `${explanation}${waited}`, failedKind)
-    else writeOpenAIError(res, KIND_STATUS[lastKind], failedKind, `${explanation}${waited}`)
+    else writeProtocolError(protocol.kind, res, KIND_STATUS[lastKind], failedKind, `${explanation}${waited}`)
 
     /**
      * 「一直等到轮到」：提前开流保住宿主连接，轮询这张票直到 working，再发请求。
@@ -1029,7 +1225,8 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
       const credential = await store.resolve(id)
       if (credential === undefined) return
       const waitStartedAt = Date.now()
-      const heartbeat = startHeartbeat(checked.model)
+      const heartbeat = startHeartbeat(protocol.kind, checked.model, !jsonMode)
+      if (!jsonMode) streamStarted = true
       try {
         const verdict = await gate.wait(credential, checked.chatId, checked.model, controller.signal, QUEUE_WAIT_LIMIT_MS)
         if (controller.signal.aborted || verdict.kind === 'aborted') return
@@ -1053,7 +1250,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
           return
         }
         try {
-          const opened = await openStream(credential, raw, contextWindow, controller.signal, Date.now() + 60_000)
+          const opened = await openStream(credential, raw, contextWindow, controller.signal, Date.now() + 60_000, protocol.upstreamHeaders)
           queueWaitedMs = opened.waitedMs
           if (controller.signal.aborted) {
             if (opened.result.ok) await opened.result.stream.cancel().catch(() => {})
@@ -1062,13 +1259,13 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
           if (opened.result.ok) {
             pool.noteSuccess(id)
             serverStreaks.delete(id)
-            await pipeToResponse(res, opened.result.stream, controller.signal, { accountId: id, model: opened.prepared.model, startedAt: requestStartedAt }, opened.head)
+            await pipeToResponse(res, opened.result.stream, controller.signal, { accountId: id, model: opened.prepared.model, startedAt: requestStartedAt }, opened.head, protocol)
             return
           }
           usage?.noteFailure(isQueueReject(opened.result) ? 'queued' : opened.result.kind, id)
           const waitedSec = Math.round((Date.now() - waitStartedAt) / 1000)
           const suffix = waitedSec >= 1 ? `（本地已排队 ${waitedSec} 秒）` : ''
-          failStream(res, `${upstreamErrorMessage(opened.result.message, opened.result.status)}${suffix}`)
+          failStream(res, `${upstreamErrorMessage(opened.result.message, opened.result.status)}${suffix}`, opened.result.kind)
         } finally {
           pool.release(id)
         }
@@ -1081,17 +1278,19 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
      * 等待期间的空帧：宿主只看「可解析的流事件」续空闲计时（SSE 注释不算），
      * 空 delta 不产生任何可见文字，但足以让连接活着。
      */
-    function startHeartbeat(model: string): { stop: () => void } {
+    function startHeartbeat(kind: ProtocolKind, model: string, allowStream: boolean): { stop: () => void } {
+      if (!allowStream) return { stop: () => {} }
       if (!res.headersSent) {
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream',
-          'Cache-Control': 'no-cache',
-          'Connection': 'keep-alive',
-          'X-Accel-Buffering': 'no',
-        })
+        res.writeHead(200, sseHeaders())
       }
       const beat = (): void => {
         if (!res.writable || res.writableEnded) return
+        if (kind === 'anthropic') {
+          // pi-ai 忽略 ping 事件（不在它的消息事件集合内），标准 Anthropic SDK 也认识；
+          // 用 ping 代替 OpenAI 的空 delta 保住宿主连接。
+          res.write(formatSse('ping', { type: 'ping' }))
+          return
+        }
         res.write(`data: ${JSON.stringify({
           id: 'codearts-queue',
           object: 'chat.completion.chunk',
@@ -1109,6 +1308,23 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     /** 响应头已经发出之后的失败：只能作为流内错误帧交代，不能再改状态码。 */
     function failStream(response: ServerResponse, message: string, code = 'queued'): void {
       if (!response.writable || response.writableEnded) return
+      if (protocol.kind === 'anthropic') {
+        if (jsonMode) {
+          writeAnthropicError(response, 502, 'api_error', message)
+          return
+        }
+        if (encoder !== undefined) {
+          const type = code === 'soft_rate' || code === 'gate_rate' || code === 'queued'
+            ? 'rate_limit_error'
+            : code === 'session_dead' || code === 'iam_stale'
+              ? 'authentication_error'
+              : 'api_error'
+          const text = encoder.emitError(message, type)
+          if (text !== '') response.write(text)
+        }
+        response.end()
+        return
+      }
       response.write(`data: ${JSON.stringify({
         choices: [{ index: 0, delta: { content: '' }, finish_reason: 'stop' }],
         error: { code, message },
@@ -1136,6 +1352,70 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     }
   }
 
+  /** 把 OpenAI SSE 聚合为一个完整响应（Anthropic 非流式路径使用）。 */
+  function aggregateOpenAIStream(chunks: readonly OpenAIChatStreamChunk[]): OpenAIChatResponse {
+    let id: string | undefined
+    let model: string | undefined
+    let content = ''
+    let reasoning = ''
+    let finishReason: string | null = null
+    let usage: OpenAIChatUsage | undefined
+    const toolCalls = new Map<number, { id: string; name: string; arguments: string }>()
+    for (const chunk of chunks) {
+      if (!chunk || typeof chunk !== 'object') continue
+      if (typeof chunk.id === 'string' && chunk.id !== '') id = chunk.id
+      if (typeof chunk.model === 'string' && chunk.model !== '') model = chunk.model
+      if (chunk.usage) usage = chunk.usage
+      const choice = chunk.choices?.[0]
+      if (!choice) continue
+      const delta = (choice.delta ?? {}) as Record<string, unknown>
+      if (typeof delta.content === 'string') content += delta.content
+      if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content
+      else if (typeof delta.reasoning === 'string') reasoning += delta.reasoning
+      if (Array.isArray(delta.tool_calls)) {
+        for (const raw of delta.tool_calls as readonly unknown[]) {
+          if (!raw || typeof raw !== 'object') continue
+          const tc = raw as { index?: unknown; id?: unknown; function?: { name?: unknown; arguments?: unknown } }
+          const index = typeof tc.index === 'number' ? tc.index : 0
+          let entry = toolCalls.get(index)
+          if (entry === undefined) {
+            entry = { id: '', name: '', arguments: '' }
+            toolCalls.set(index, entry)
+          }
+          if (typeof tc.id === 'string' && tc.id !== '') entry.id = tc.id
+          if (typeof tc.function?.name === 'string') entry.name += tc.function.name
+          if (typeof tc.function?.arguments === 'string') entry.arguments += tc.function.arguments
+        }
+      }
+      if (choice.finish_reason) finishReason = choice.finish_reason
+    }
+    const message: {
+      role: string
+      content: string | null
+      reasoning_content?: string
+      tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }>
+    } = {
+      role: 'assistant',
+      content: content || null,
+      ...(reasoning !== '' ? { reasoning_content: reasoning } : {}),
+    }
+    if (toolCalls.size > 0) {
+      message.tool_calls = [...toolCalls.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([, value]) => ({
+          id: value.id,
+          type: 'function',
+          function: { name: value.name, arguments: value.arguments },
+        }))
+    }
+    return {
+      ...(id === undefined ? {} : { id }),
+      ...(model === undefined ? {} : { model }),
+      choices: [{ message, finish_reason: finishReason }],
+      ...(usage === undefined ? {} : { usage }),
+    }
+  }
+
   /** 把上游 SSE 按事件边界转发给 DSH，直到流结束或被中止。 */
   async function pipeToResponse(
     res: ServerResponse,
@@ -1143,15 +1423,19 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     signal: AbortSignal,
     attribution?: { accountId: string; model: string; startedAt?: number },
     head?: Uint8Array,
+    protocol?: ChatProtocolOptions,
   ): Promise<void> {
+    const isAnthropic = protocol?.kind === 'anthropic'
+    const jsonMode = isAnthropic && protocol?.stream === false
+    const encoder = isAnthropic
+      ? new AnthropicStreamEncoder(protocol?.requestedModel ?? attribution?.model ?? '')
+      : undefined
+    const fallbackModel = protocol?.requestedModel ?? attribution?.model ?? ''
+    const jsonChunks: OpenAIChatStreamChunk[] = []
+    let jsonError: string | undefined
     // 「一直等到轮到」会在等票期间先发头 + 空帧保活；那时这里不能再写一次头。
-    if (!res.headersSent) {
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      })
+    if (!jsonMode && !res.headersSent) {
+      res.writeHead(200, sseHeaders())
     }
     const reader = stream.getReader()
     const decoder = new TextDecoder()
@@ -1165,8 +1449,36 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
     let sawDone = false
     /** 首个真正写出的帧记一次 TTFT；之后不再记。 */
     let firstFrame = true
+    let ended = false
+    const markFirstFrame = (): void => {
+      if (!firstFrame) return
+      firstFrame = false
+      if (usage !== undefined && attribution?.startedAt !== undefined) {
+        usage.noteLatency(Date.now() - attribution.startedAt)
+      }
+    }
     const finish = (): void => {
-      if (!res.writable || res.writableEnded) return
+      if (ended || !res.writable || res.writableEnded) return
+      ended = true
+      if (jsonMode) {
+        if (jsonError !== undefined) {
+          writeAnthropicError(res, 502, 'api_error', jsonError)
+          return
+        }
+        markFirstFrame()
+        const message = openaiChatToAnthropic(aggregateOpenAIStream(jsonChunks), fallbackModel)
+        writeJson(res, 200, message)
+        return
+      }
+      if (encoder !== undefined) {
+        const tail = encoder.finalize()
+        if (tail !== '') {
+          markFirstFrame()
+          if (res.writable) res.write(tail)
+        }
+        res.end()
+        return
+      }
       res.end(sawDone ? undefined : 'data: [DONE]\n\n')
     }
     try {
@@ -1186,13 +1498,35 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
           if (usage !== undefined && attribution !== undefined && frame.includes('"usage"')) {
             recordFrameUsage(frame, attribution)
           }
-          if (res.writable) {
-            if (firstFrame) {
-              firstFrame = false
-              if (usage !== undefined && attribution?.startedAt !== undefined) {
-                usage.noteLatency(Date.now() - attribution.startedAt)
+          if (jsonMode) {
+            const trimmed = frame.trim()
+            const payload = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed
+            if (payload === '' || payload === '[DONE]') continue
+            try {
+              const parsed = JSON.parse(payload) as OpenAIChatStreamChunk & { error?: { message?: unknown; code?: unknown } }
+              if (parsed !== null && typeof parsed === 'object') {
+                if (parsed.error !== undefined && parsed.error !== null) {
+                  jsonError = typeof parsed.error.message === 'string' && parsed.error.message !== ''
+                    ? parsed.error.message
+                    : JSON.stringify(parsed.error)
+                }
+                jsonChunks.push(parsed)
               }
+            } catch {
+              // 半帧/非 JSON：忽略
             }
+            continue
+          }
+          if (encoder !== undefined) {
+            const text = encoder.pushSseFrame(frame)
+            if (text !== '') {
+              markFirstFrame()
+              if (res.writable) res.write(text)
+            }
+            continue
+          }
+          if (res.writable) {
+            markFirstFrame()
             res.write(frame + '\n\n')
           }
         }
@@ -1202,6 +1536,20 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
       // 用户点「停止生成」也会走到这里，那不是故障，别刷日志。
       if (!signal.aborted) {
         logger?.warn('dsh-codearts: upstream stream failed mid-flight', error)
+      }
+      if (jsonMode) {
+        if (!res.headersSent && !signal.aborted) {
+          const detail = error instanceof Error ? error.message : String(error)
+          writeAnthropicError(res, 502, 'api_error', describeNetworkError(error) ?? `Upstream stream ended early: ${detail}`)
+        }
+        return
+      }
+      if (encoder !== undefined && !signal.aborted) {
+        const text = encoder.handleStreamError(error)
+        if (text !== '' && res.writable) {
+          markFirstFrame()
+          res.write(text)
+        }
       }
       finish()
     }

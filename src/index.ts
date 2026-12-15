@@ -44,9 +44,10 @@ import { refreshCatalog } from './discovery.ts'
 import { CodeArtsUsageTracker, codeartsUsagePath } from './usage.ts'
 import { CodeArtsQueueGate } from './queue.ts'
 import { CodeArtsCreditCache } from './credits.ts'
-import { createCodeArtsAdapter, CODEARTS_PROVIDER } from './adapter.ts'
+import { createCodeArtsAdapter, CODEARTS_PROVIDER, type CodeArtsApiProtocol } from './adapter.ts'
 import { probePiAiCompat } from './pi-ai-compat.ts'
-import { createCodeArtsShim, recentRequestShapes, recentUsageShapes } from './shim.ts'
+import { createCodeArtsShim, DEFAULT_ANTHROPIC_MODEL, recentRequestShapes, recentUsageShapes } from './shim.ts'
+import { DEFAULT_VISION_MODEL } from './vision-routing.ts'
 import { registerCodeArtsStatusRoute, runInteractiveLogin, summarizeClaims } from './web-status.ts'
 import type {
   CodeArtsAccountCredits,
@@ -171,6 +172,17 @@ export interface Config {
    * 宿主快照，改了要重载插件才生效。
    */
   retryPolicy?: { maxRetries?: number; initialDelayMs?: number; maxDelayMs?: number }
+  /**
+   * Wire protocol between DSH's pi-ai adapter and the internal loopback shim.
+   * Defaults to `anthropic-messages` (DSH's preferred protocol); set to
+   * `openai-completions` to fall back. Snapshot at provider registration, so a
+   * change requires reloading the plugin.
+   */
+  apiProtocol?: CodeArtsApiProtocol
+  /** Fallback CodeArts model for Anthropic requests whose model name is unknown (default glm-5.3-flash). */
+  anthropicModel?: string
+  /** Vision model used when a text-only model receives a new image (default glm-5.3-flash). */
+  visionModel?: string
   /** 对话输入框下方那行「积分 N」是否显示。缺省 = 显示（老配置不改行为）。 */
   showCreditDock?: boolean
   /** 等上游开流时那行「排队第 N 位」是否显示。缺省 = 显示。 */
@@ -253,6 +265,9 @@ export const Config: z<Config> = z.object({
     initialDelayMs: z.natural(),
     maxDelayMs: z.natural(),
   }).description('Host retry budget for this provider (issue #14). Defaults to 8 retries (≈45.5s of backoff) so it outlasts the 30s account cooldown; changes apply after the plugin reloads.').volatile(),
+  apiProtocol: z.union(['openai-completions', 'anthropic-messages']).default('anthropic-messages').description('Wire protocol between the DSH pi-ai adapter and the internal loopback shim. Defaults to anthropic-messages; changes apply after the plugin reloads.').volatile(),
+  anthropicModel: z.string().default(DEFAULT_ANTHROPIC_MODEL).description('Fallback CodeArts model for Anthropic requests whose model name is not in the catalog (default glm-5.3-flash). Applies immediately.').volatile(),
+  visionModel: z.string().default(DEFAULT_VISION_MODEL).description('Vision model used when a text-only CodeArts model receives a new image (default glm-5.3-flash). Applies immediately.').volatile(),
   showCreditDock: z.boolean().default(true).description('Show the remaining-credits line under the chat input box').volatile(),
   showQueueDock: z.boolean().default(true).description('Show the upstream queue position under the chat input box').volatile(),
   showSidebarPanel: z.boolean().default(false).description('Show a CodeArts icon in the DSH sidebar icon column, opening this page in the middle column').volatile(),
@@ -674,6 +689,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     keeperTimer.unref?.()
   }
 
+  let keeperArming = false
   /** 开关变化时立刻响应：打开就马上起，关掉就撤掉巡检（进程本身留给「结束」按钮）。 */
   const armKeepAliveDaemon = (): void => {
     if (stopped) return
@@ -683,10 +699,19 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       keeperSpawnedAt = 0
       return
     }
-    if (keeperTimer !== undefined) return
-    ensureKeeper()
-    keeperTimer = setTimeout(() => void keeperLoop(), KEEPER_ENSURE_MS)
-    keeperTimer.unref?.()
+    if (keeperTimer !== undefined || keeperArming) return
+    keeperArming = true
+    void store.authMode().then(mode => {
+      keeperArming = false
+      // 常驻守护进程只续 OAuth refresh_token；AK/SK 模式没有可续的凭证。
+      if (stopped || mode !== 'oauth') return
+      if (current().keepAliveDaemon !== true || keeperTimer !== undefined) return
+      ensureKeeper()
+      keeperTimer = setTimeout(() => void keeperLoop(), KEEPER_ENSURE_MS)
+      keeperTimer.unref?.()
+    }).catch(() => {
+      keeperArming = false
+    })
   }
 
   /**
@@ -697,6 +722,15 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
    * 这种差异排查起来极其费劲。
    */
   const claimAll = async (accountId?: string): Promise<CodeArtsClaimResult> => {
+    if (await store.authMode() !== 'oauth') {
+      return {
+        ok: false,
+        claimed: false,
+        state: 'failed',
+        amount: 0,
+        message: 'AK/SK 模式下暂不支持每日签到（福利接口需要 OAuth 登录态）；请使用华为云账号登录后再领取',
+      }
+    }
     const ids = accountId === undefined ? await store.ids() : [accountId]
     if (ids.length === 0) {
       return { ok: false, claimed: false, state: 'failed', amount: 0, message: 'no usable credential' }
@@ -782,8 +816,12 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     concurrency: () => ({ default: concurrencyNow, caps: { ...concurrencyCapsNow } }),
     setAccountConcurrency,
     pool: () => pool.list(),
-    // 重新登录/贴新 token 成功后，把这个号从禁用里捞出来（disabled 不清的话登录也救不回来）。
-    reviveAccount: id => pool.revive(id),
+    // 重新登录/贴新 token/保存 AK/SK 成功后，把这个号从禁用里捞出来（disabled 不清的话登录也救不回来）。
+    reviveAccount: id => {
+      pool.revive(id)
+      armKeepAliveDaemon()
+      armAutoClaim()
+    },
     usage: () => usage.snapshot(),
     queue: () => queue.snapshot(),
     recentRequests: () => recentRequestShapes(),
@@ -846,7 +884,11 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       async run(session) {
         const outcome = await runInteractiveLogin({
           store,
-          reviveAccount: id => pool.revive(id),
+          reviveAccount: id => {
+            pool.revive(id)
+            armKeepAliveDaemon()
+            armAutoClaim()
+          },
           signal: session.signal,
           notify: notice => session.notify(notice),
           prompt: question => session.prompt(question),
@@ -1051,6 +1093,11 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       autoClaimTimer = undefined
       return
     }
+    if (await store.authMode() !== 'oauth') {
+      // 签到福利接口需要 OAuth 登录态；AK/SK 模式跳过，登录 OAuth 后会重新拉起。
+      autoClaimTimer = undefined
+      return
+    }
     autoClaimTries += 1
     let retry = false
     try {
@@ -1082,6 +1129,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
   }
 
   /** 按当前开关状态（重新）拉起自动领取；开关关掉时把在等的定时器撤掉。 */
+  let autoClaimArming = false
   const armAutoClaim = (): void => {
     if (stopped) return
     if (!dock().autoClaim) {
@@ -1090,10 +1138,17 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       autoClaimTries = 0
       return
     }
-    if (autoClaimTimer !== undefined) return
-    autoClaimTries = 0
-    autoClaimTimer = setTimeout(() => void autoClaimLoop(), AUTO_CLAIM_FIRST_DELAY_MS)
-    autoClaimTimer.unref?.()
+    if (autoClaimTimer !== undefined || autoClaimArming) return
+    autoClaimArming = true
+    void store.authMode().then(mode => {
+      autoClaimArming = false
+      if (stopped || mode !== 'oauth' || !dock().autoClaim || autoClaimTimer !== undefined) return
+      autoClaimTries = 0
+      autoClaimTimer = setTimeout(() => void autoClaimLoop(), AUTO_CLAIM_FIRST_DELAY_MS)
+      autoClaimTimer.unref?.()
+    }).catch(() => {
+      autoClaimArming = false
+    })
   }
 
   // 上面两个循环都是自我重排的，必须在这里统一收口：插件停用时残留的定时器
@@ -1137,6 +1192,8 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     // 每次请求实时读：用户在设置里改了覆盖值，不必等下一轮模型发现就生效。
     contextWindowOverrides: () => current().contextWindowOverrides,
     waitInQueue: () => current().queueWaitUntilReady === true,
+    anthropicModel: () => current().anthropicModel,
+    visionModel: () => current().visionModel,
   })
 
   // 账本懒加载：读盘失败/文件不存在都不影响插件启动。
@@ -1171,6 +1228,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
         catalog,
         enabledModels,
         retryPolicy: current().retryPolicy,
+        apiProtocol: current().apiProtocol,
         resolveAttachments: () => ctx.get('attachments'),
       })
 

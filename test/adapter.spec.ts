@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
   createCodeArtsAdapter,
+  DEFAULT_CODEARTS_API_PROTOCOL,
   DEFAULT_CODEARTS_MAX_RETRIES,
   resolveCodeArtsRetryPolicy,
+  toPiModel,
+  type CodeArtsApiProtocol,
   type CodeArtsRetryPolicyConfig,
 } from '../src/adapter.ts'
 import { CodeArtsCatalog, type CodeArtsModelInfo } from '../src/catalog.ts'
@@ -82,5 +85,46 @@ describe('codearts retry policy', () => {
     expect(policy.maxRetries).toBe(DEFAULT_CODEARTS_MAX_RETRIES)
     expect(policy.initialDelayMs).toBe(500)
     expect(policy.maxDelayMs).toBe(10_000)
+  })
+})
+
+
+describe('codearts adapter wire protocol', () => {
+  it('defaults to anthropic-messages and points at the shim anthropic base', () => {
+    expect(DEFAULT_CODEARTS_API_PROTOCOL).toBe('anthropic-messages')
+    const m = toPiModel(model('GLM-5.2'), 'http://127.0.0.1:1/anthropic', 'anthropic-messages') as unknown as {
+      api: string
+      baseUrl: string
+      compat?: Record<string, unknown>
+    }
+    expect(m.api).toBe('anthropic-messages')
+    expect(m.baseUrl).toBe('http://127.0.0.1:1/anthropic')
+    expect(m.compat).toEqual({ forceAdaptiveThinking: true, allowEmptySignature: true })
+  })
+
+  it('keeps openai-completions available as a fallback', () => {
+    const m = toPiModel(model('GLM-5.2'), 'http://127.0.0.1:1/v1', 'openai-completions') as unknown as {
+      api: string
+      baseUrl: string
+      compat?: unknown
+    }
+    expect(m.api).toBe('openai-completions')
+    expect(m.baseUrl).toBe('http://127.0.0.1:1/v1')
+    expect(m.compat).toBeUndefined()
+  })
+
+  it('builds an adapter for either protocol', () => {
+    const catalog = new CodeArtsCatalog()
+    catalog.set([model('GLM-5.2')])
+    const shim = {
+      ready: Promise.resolve(),
+      baseUrl: () => 'http://127.0.0.1:1',
+      token: () => 'shim-secret',
+      close: async () => {},
+    }
+    for (const apiProtocol of ['anthropic-messages', 'openai-completions'] as CodeArtsApiProtocol[]) {
+      const created = createCodeArtsAdapter({ shim, catalog, apiProtocol, resolveAttachments: undefined })
+      expect(created.adapter).toBeDefined()
+    }
   })
 })

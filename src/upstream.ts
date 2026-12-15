@@ -16,6 +16,7 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { Readable } from 'node:stream'
 import { signRequest, type SignCredential } from './signer.ts'
+import { normalizeOpenAIChatBody } from './normalize.ts'
 import {
   backfillParams,
   isBenefitModel,
@@ -580,6 +581,8 @@ export interface PreparedChatBody {
    * 不会出现「守卫说 40 万、报错说 39 万」的漂移。
    */
   promptTokens: number
+  /** Extra unsiged headers to add after signing (e.g. forwarded Anthropic version). */
+  extraHeaders?: Readonly<Record<string, string>>
 }
 
 /**
@@ -602,14 +605,22 @@ export interface PreparedChatBody {
  * @param contextWindow 该模型的上下文窗口（来自 catalog）。传 0 表示不知道，
  *   此时只做上限钳制、不做「装不下」判断。
  */
-export function prepareChatBody(rawJson: string, contextWindow = 0): PreparedChatBody {
-  let parsed: Record<string, unknown> = {}
+export function prepareChatBody(
+  rawJson: string,
+  contextWindow = 0,
+  extraHeaders?: Readonly<Record<string, string>>,
+): PreparedChatBody {
+  const withExtra = extraHeaders === undefined ? {} : { extraHeaders }
+  let rawParsed: Record<string, unknown> = {}
   try {
-    parsed = JSON.parse(rawJson) as Record<string, unknown>
+    rawParsed = JSON.parse(rawJson) as Record<string, unknown>
   } catch {
     // 解析失败仍拼一个最小请求，让上游自己报错
-    return { url: `${SNAP_HOST}${EP_CHAT}`, body: rawJson, model: '', chatId: '', promptTokens: 0 }
+    return { url: `${SNAP_HOST}${EP_CHAT}`, body: rawJson, model: '', chatId: '', promptTokens: 0, ...withExtra }
   }
+  // Shared with the Anthropic transform output: developer role, max_completion_tokens,
+  // reasoning_effort aliases and object-form tool_choice (opencode-codearts decisions).
+  const parsed = normalizeOpenAIChatBody(rawParsed).body
   const model = typeof parsed.model === 'string' ? canonicalModel(parsed.model) : ''
   const chatId = conversationChatId(parsed)
 
@@ -659,6 +670,7 @@ export function prepareChatBody(rawJson: string, contextWindow = 0): PreparedCha
           model,
           chatId,
           promptTokens,
+          ...withExtra,
           error: `上下文放不下：${model} 的窗口是 ${contextWindow} tokens，本次请求（含 ${Array.isArray(body.messages) ? body.messages.length : 0} 条消息与工具定义）估算约 ${promptTokens} tokens，剩余不足 ${MIN_USEFUL_OUTPUT_TOKENS} tokens 的生成余量。请新建会话或改用上下文更大的模型；如果目录里的窗口值不准，可在设置里覆盖该模型的 contextWindow。`,
         }
       }
@@ -682,7 +694,7 @@ export function prepareChatBody(rawJson: string, contextWindow = 0): PreparedCha
   body.chat_id = chatId
   body.prompt_cache_key = chatId
   body.tool_stream = true
-  return { url: `${SNAP_HOST}${EP_CHAT}`, body: JSON.stringify(body), model, chatId, promptTokens }
+  return { url: `${SNAP_HOST}${EP_CHAT}`, body: JSON.stringify(body), model, chatId, promptTokens, ...withExtra }
 }
 
 /**
@@ -1106,7 +1118,13 @@ function openAIDone(): Uint8Array {
  */
 export async function chatStream(
   credential: CodeArtsResolved,
-  prepared: { url: string; body: string; model: string; chatId?: string },
+  prepared: {
+    url: string
+    body: string
+    model: string
+    chatId?: string
+    extraHeaders?: Readonly<Record<string, string>>
+  },
   signal?: AbortSignal,
 ): Promise<ChatResult> {
   const traceId = randomTraceId()
@@ -1119,8 +1137,8 @@ export async function chatStream(
     headers: {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': traceId,
       'X-Language': 'zh-cn',
       'app-id': 'CodeAgent3.0',
@@ -1145,12 +1163,21 @@ export async function chatStream(
     req.headers.set('Chat-Id', prepared.chatId)
     req.headers.set('Session-Id', sessionIdFor(prepared.chatId))
   }
+  if (prepared.extraHeaders !== undefined) {
+    for (const [name, value] of Object.entries(prepared.extraHeaders)) {
+      if (value !== '') req.headers.set(name, value)
+    }
+  }
 
   let resp: Response
   try {
     resp = await dispatch(req, bodyBuf, signal)
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
+    const base = err instanceof Error ? err.message : String(err)
+    const cause = err instanceof Error && err.cause !== undefined
+      ? ` (${err.cause instanceof Error ? err.cause.message : String(err.cause)})`
+      : ''
+    const message = `${base}${cause}`
     // 用户点「停止生成」会让 fetch 抛 AbortError，它也会走到这里。那不是上游故障，
     // 绝不能归类成 'server' —— 调用方会据此把账号判为故障（冷却/停用），于是「打断
     // 一次」就变成「这个账号三十秒内不可用」。调用方仍必须先看 signal.aborted。
@@ -1356,7 +1383,7 @@ export async function signedGet(
       'Content-Type': 'application/json',
       'X-Language': 'zh-cn',
       ...(agentType === undefined ? {} : { 'Agent-Type': agentType }),
-      'X-Security-Token': credential.securityToken,
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
     },
   })
   if (credential.accessKeyId && credential.secretAccessKey) {
@@ -1672,8 +1699,8 @@ async function fetchThinkingVariants(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': randomTraceId(),
       'X-Language': 'zh-cn',
       'Agent-Type': 'PromptCenter',
@@ -1738,8 +1765,8 @@ export async function fetchQueueStatus(
     method: 'GET',
     headers: {
       'Content-Type': 'application/json',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': randomTraceId(),
       'X-Language': 'zh-cn',
     },
@@ -1784,8 +1811,8 @@ export async function clearQueueStatus(
     method: 'DELETE',
     headers: {
       'Content-Type': 'application/json',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': randomTraceId(),
       'X-Language': 'zh-cn',
     },
@@ -1934,7 +1961,8 @@ export async function claimBenefit(credential: CodeArtsResolved, abort?: AbortSi
     headers: {
       'Content-Type': 'application/json',
       'X-Language': 'zh-cn',
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
     },
     body: bodyBuf,
   })
@@ -2044,9 +2072,9 @@ async function welfareRequest(
       'Content-Type': 'application/json',
       'X-Language': 'zh-cn',
       'x-snap-traceid': hex32(),
-      'x-auth-token': credential.token,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
       'Agent-Type': 'PromptCenter',
-      'X-Security-Token': credential.securityToken,
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
     },
     ...(body === undefined ? {} : { body }),
   })

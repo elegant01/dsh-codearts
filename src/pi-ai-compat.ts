@@ -53,6 +53,14 @@ async function runProbe(): Promise<string | undefined> {
     return `pi-ai 不兼容：这份 @earendil-works/pi-ai 处理不了宿主折叠出的 system 消息（${messageOf(error)}），`
       + `每条请求都会在出网前失败。${hint}`
   }
+  try {
+    const anthropic = await import('@earendil-works/pi-ai/api/anthropic-messages.lazy')
+    if (typeof anthropic.anthropicMessagesApi !== 'function') {
+      return `pi-ai 不兼容：这份 @earendil-works/pi-ai 没有 anthropicMessagesApi。${hint}`
+    }
+  } catch (error: unknown) {
+    return `pi-ai 不兼容：读不到 @earendil-works/pi-ai/api/anthropic-messages.lazy（${messageOf(error)}）。${hint}`
+  }
   return undefined
 }
 
