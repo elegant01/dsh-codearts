@@ -43,8 +43,8 @@ import { CodeArtsUsageTracker, codeartsUsagePath } from './usage.ts'
 import { CODEARTS_VERSION } from './version.ts'
 import { runInteractiveLogin } from './web-status.ts'
 
-/** Bumped when a `--json` document changes shape (7: authMode + local AK/SK). */
-const JSON_SCHEMA_VERSION = 7
+/** Bumped when a `--json` document changes shape (8: authMode `mixed` + local AK/SK). */
+const JSON_SCHEMA_VERSION = 8
 
 type Action = 'doctor' | 'identity' | 'login' | 'logout' | 'models' | 'status' | 'usage'
 
@@ -59,7 +59,7 @@ interface StatusOut {
   schemaVersion: number
   version: string
   signedIn: boolean
-  authMode: 'oauth' | 'aksk' | 'none'
+  authMode: 'oauth' | 'aksk' | 'mixed' | 'none'
   aksk: AkskStatusOut
   label?: string
   storedAt?: number
@@ -81,7 +81,7 @@ interface DoctorOut {
   authPath: string
   authFileExists: boolean
   signedIn: boolean
-  authMode: 'oauth' | 'aksk' | 'none'
+  authMode: 'oauth' | 'aksk' | 'mixed' | 'none'
   aksk: AkskStatusOut
   /** The stored credential carries AK/SK, so SDK-HMAC signing is possible. */
   signable: boolean
@@ -150,7 +150,7 @@ async function status(jsonOutput: boolean): Promise<number> {
     process.stdout.write(`signed in — ${accounts.length} account${accounts.length === 1 ? '' : 's'} (mode: ${authMode}):\n`)
     for (const account of accounts) process.stdout.write(`  - ${describeAccount(account)}\n`)
     if (aksk.configured && !aksk.active) {
-      process.stdout.write(`  note: local AK/SK is saved (${aksk.accessKeyIdMasked ?? '****'}) but OAuth takes priority\n`)
+      process.stdout.write(`  note: local AK/SK is saved (${aksk.accessKeyIdMasked ?? '****'}) but currently paused\n`)
     }
     if (!out.signable) {
       process.stdout.write('warning: no account carries AK/SK, so requests cannot be signed and chats will be rejected\n')
@@ -429,7 +429,7 @@ async function doctor(jsonOutput: boolean): Promise<number> {
   process.stdout.write(`  file exists : ${out.authFileExists ? 'yes' : 'no'}${exists ? ` (${statSync(accountsPath).size} bytes)` : ''}\n`)
   process.stdout.write(`  accounts    : ${accounts.length}\n`)
   for (const account of accounts) process.stdout.write(`    - ${describeAccount(account)}\n`)
-  process.stdout.write(`  auth mode   : ${authMode}${aksk.configured ? ` (local AK/SK ${aksk.accessKeyIdMasked ?? '****'}${aksk.active ? '' : ', inactive while OAuth is signed in'})` : ''}\n`)
+  process.stdout.write(`  auth mode   : ${authMode}${aksk.configured ? ` (local AK/SK ${aksk.accessKeyIdMasked ?? '****'}${aksk.active ? '' : ', paused'})` : ''}\n`)
   process.stdout.write(`  signable    : ${out.signable ? 'yes (AK/SK present)' : 'no (no AK/SK)'}\n`)
   if (hints.length === 0) {
     process.stdout.write('no issues found\n')

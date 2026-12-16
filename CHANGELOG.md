@@ -15,8 +15,8 @@
   （`anthropicModel`）、Anthropic SSE 事件序列与错误归一化；并针对 DSH pi-ai 补上
   `output_config.effort`（保留 high/max）、`message_delta` 回填 input/cache usage、ping 心跳保活。
 - **AK/SK 登录（设置界面输入 + 本地落盘）**：CodeArts 卡片新增 AK/SK 表单（AK、SK、可选
-  Security Token 与备注），复用 `.codearts-accounts.json`（0600）；与 OAuth 二选一且 OAuth 优先，
-  删光 OAuth 账号后 AK/SK 自动生效。不读取环境变量或 shell profile；SK 永不回传界面或日志；
+  Security Token 与备注），复用 `.codearts-accounts.json`（0600）；**与 OAuth 账号共存**，
+  各有独立启用开关，OAuth 关闭后 AK/SK 自动参与轮转。不读取环境变量或 shell profile；SK 永不回传界面或日志；
   AK/SK 模式下聊天/模型发现/用量走无 STS token 的 AK/SK 签名（自动省略 `x-auth-token` /
   `X-Security-Token`），每日签到自动跳过并提示。
 - 新增配置项：`apiProtocol`（默认 `anthropic-messages`）、`anthropicModel`、`visionModel`
@@ -43,6 +43,12 @@
   经合并与参数回填不丢失；内置来源同时过滤 `display_enabled === false`。每轮成功发现后把
   目录原子写入 `$DSH_HOME/.codearts-models.json`（0600），有已存账号时启动先用上次快照
   垫底，首轮发现成功即覆盖。
+
+### 修复
+
+- **多账号：AK/SK 与 OAuth 不再互斥**：AK/SK 虚拟账号始终出现在账号列表并拥有启用/置顶/删除开关，
+  与 OAuth 账号一起参与轮转；暂停全部 OAuth 账号后 AK/SK 立即接替，不再出现「关闭 OAuth 后仍无账号可用」。
+  认证模式新增 `mixed`（两者同时启用），签到与 OAuth 保活只针对启用中的 OAuth 账号。
 
 ### 测试
 

@@ -535,7 +535,7 @@ function CreditBlock({
   )
 }
 
-/** AK/SK 登录/备用表单：本地保存 AK/SK，与 OAuth 二选一（OAuth 优先）。 */
+/** AK/SK 登录表单：本地保存 AK/SK，与 OAuth 账号共存、各自有启用开关。 */
 function AkskForm({
   t,
   accessKeyId,
@@ -2173,8 +2173,13 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                   </Button>
                 </div>
 
-                {status?.authMode === 'aksk' && <p className={styles.hint}>{t('akskActiveHint')}</p>}
-                {status?.authMode === 'oauth' && status.aksk?.configured === true && (
+                {status?.authMode === 'aksk' && status.aksk?.active === true && (
+                  <p className={styles.hint}>{t('akskActiveHint')}</p>
+                )}
+                {(status?.authMode === 'oauth' || status?.authMode === 'mixed')
+                  && status.aksk?.configured === true
+                  && status.aksk.active === true
+                  && (
                   <p className={styles.hint}>
                     {t('akskInactiveHint', { ak: status.aksk.accessKeyIdMasked ?? '****' })}
                     {' '}
@@ -2368,7 +2373,8 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                             error={credit.creditsError}
                             t={t}
                             onClaim={() => void claim(account.id)}
-                            claimEnabled={status?.authMode !== 'aksk'}
+                            claimEnabled={!isAkskAccount && !account.paused
+                              && (status?.authMode === 'oauth' || status?.authMode === 'mixed')}
                             claiming={claimingId === account.id || claimingId === CLAIM_ALL}
                             claimResult={claimResults[account.id] ?? null}
                             justClaimed={claimedIds[account.id] === true}

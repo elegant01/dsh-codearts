@@ -74,7 +74,7 @@ export interface CodeArtsSettingsKey {
   signingIn: string
   openManually: string
   manualToken: string
-  /** AK/SK 登录（本地保存，与 OAuth 二选一，OAuth 优先）。 */
+  /** AK/SK 登录（本地保存，与 OAuth 账号共存）。 */
   akskLogin: string
   akskToolbarAdd: string
   akskAccessKeyLabel: string
@@ -314,7 +314,7 @@ export const zh: CodeArtsSettingsKey = {
   statusSignedOut: '未登录',
   statusExpired: '凭证已过期',
   descSignedIn: '凭证已就绪，勾选的模型会出现在模型选择器里。',
-  descSignedOut: '用华为云账号登录（优先），或在下方填写 AK/SK（本地保存，OAuth 优先生效）。',
+  descSignedOut: '用华为云账号登录，或在下方填写 AK/SK（本地保存）；两者可同时启用。',
   statusLoading: '加载中…',
   statusUnavailable: '状态读取失败',
   descLoading: '正在读取账号、模型与用量…',
@@ -381,8 +381,8 @@ export const zh: CodeArtsSettingsKey = {
   akskSecurityTokenPlaceholder: '临时 AK/SK 才需要填写',
   akskSave: '保存 AK/SK',
   akskClear: '清除 AK/SK',
-  akskActiveHint: '当前使用本地保存的 AK/SK。用华为云账号登录后将自动切换为 OAuth（OAuth 优先）。',
-  akskInactiveHint: '本地已保存 AK/SK（{ak}），但当前 OAuth 生效中，AK/SK 暂不生效。',
+  akskActiveHint: '当前使用本地保存的 AK/SK（OAuth 账号已暂停或未启用）。',
+  akskInactiveHint: '本地已保存 AK/SK（{ak}），已作为独立账号参与轮转；OAuth 与它可同时启用。',
   akskTag: 'AK/SK',
   akskClaimHint: 'AK/SK 模式下暂不支持每日签到领取（需要 OAuth 登录态）。',
   loginFailed: '登录失败，请重试',
@@ -581,7 +581,7 @@ export const en: CodeArtsSettingsKey = {
   statusSignedOut: 'Not signed in',
   statusExpired: 'Credential expired',
   descSignedIn: 'Credential is ready. Checked models show up in the model picker.',
-  descSignedOut: 'Sign in with your Huawei Cloud account (preferred), or enter an AK/SK below (saved locally; OAuth takes priority).',
+  descSignedOut: 'Sign in with your Huawei Cloud account, or enter an AK/SK below (saved locally); both can be enabled together.',
   statusLoading: 'Loading…',
   statusUnavailable: 'Status unavailable',
   descLoading: 'Reading accounts, models and usage…',
@@ -648,8 +648,8 @@ export const en: CodeArtsSettingsKey = {
   akskSecurityTokenPlaceholder: 'Only needed for temporary AK/SK',
   akskSave: 'Save AK/SK',
   akskClear: 'Clear AK/SK',
-  akskActiveHint: 'Using the locally saved AK/SK. Signing in with a Huawei Cloud account switches to OAuth automatically (OAuth takes priority).',
-  akskInactiveHint: 'Local AK/SK ({ak}) is saved, but OAuth is currently active so AK/SK is not in effect.',
+  akskActiveHint: 'Using the locally saved AK/SK (the OAuth account is paused or not enabled).',
+  akskInactiveHint: 'Local AK/SK ({ak}) is saved and participates in rotation as its own account; OAuth and AK/SK can be enabled together.',
   akskTag: 'AK/SK',
   akskClaimHint: 'Daily check-in claims are unavailable in AK/SK mode (an OAuth session is required).',
   loginFailed: 'Sign-in failed, please retry',

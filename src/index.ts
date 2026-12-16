@@ -29,7 +29,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-authorization'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type { CredentialKey } from '@deepseek-ai/dsh-credentials/types'
-import { CodeArtsAccountStore, codeartsAccountsPath, codeartsDebugLogPath, codeartsRefreshLogPath } from './auth.ts'
+import { AKSK_ACCOUNT_ID, CodeArtsAccountStore, codeartsAccountsPath, codeartsDebugLogPath, codeartsRefreshLogPath } from './auth.ts'
 import { CodeArtsAccountPool, DEFAULT_MAX_CONCURRENT } from './account-pool.ts'
 import {
   catalogSignature,
@@ -733,7 +733,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     void store.authMode().then(mode => {
       keeperArming = false
       // 常驻守护进程只续 OAuth refresh_token；AK/SK 模式没有可续的凭证。
-      if (stopped || mode !== 'oauth') return
+      if (stopped || (mode !== 'oauth' && mode !== 'mixed')) return
       if (current().keepAliveDaemon !== true || keeperTimer !== undefined) return
       ensureKeeper()
       keeperTimer = setTimeout(() => void keeperLoop(), KEEPER_ENSURE_MS)
@@ -751,18 +751,20 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
    * 这种差异排查起来极其费劲。
    */
   const claimAll = async (accountId?: string): Promise<CodeArtsClaimResult> => {
-    if (await store.authMode() !== 'oauth') {
+    // 签到只走 OAuth 账号：AK/SK 是并存的备用账号，不能调用福利接口。
+    const ids = accountId === undefined
+      ? (await store.dispatchIds()).filter(id => id !== AKSK_ACCOUNT_ID)
+      : accountId === AKSK_ACCOUNT_ID
+        ? []
+        : [accountId]
+    if (ids.length === 0) {
       return {
         ok: false,
         claimed: false,
         state: 'failed',
         amount: 0,
-        message: 'AK/SK 模式下暂不支持每日签到（福利接口需要 OAuth 登录态）；请使用华为云账号登录后再领取',
+        message: '没有启用中的 OAuth 账号可领取签到（AK/SK 模式下福利接口不可用）',
       }
-    }
-    const ids = accountId === undefined ? await store.ids() : [accountId]
-    if (ids.length === 0) {
-      return { ok: false, claimed: false, state: 'failed', amount: 0, message: 'no usable credential' }
     }
     // 逐号串行领：签到是轻量操作，串行能避免同一时刻对福利中心打一串并发。
     const results: CodeArtsClaimAccountResult[] = []
@@ -1125,8 +1127,8 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       autoClaimTimer = undefined
       return
     }
-    if (await store.authMode() !== 'oauth') {
-      // 签到福利接口需要 OAuth 登录态；AK/SK 模式跳过，登录 OAuth 后会重新拉起。
+    if (!['oauth', 'mixed'].includes(await store.authMode())) {
+      // 签到福利接口需要 OAuth 登录态；仅有 AK/SK 时跳过，登录 OAuth 后会重新拉起。
       autoClaimTimer = undefined
       return
     }
@@ -1174,7 +1176,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     autoClaimArming = true
     void store.authMode().then(mode => {
       autoClaimArming = false
-      if (stopped || mode !== 'oauth' || !dock().autoClaim || autoClaimTimer !== undefined) return
+      if (stopped || (mode !== 'oauth' && mode !== 'mixed') || !dock().autoClaim || autoClaimTimer !== undefined) return
       autoClaimTries = 0
       autoClaimTimer = setTimeout(() => void autoClaimLoop(), AUTO_CLAIM_FIRST_DELAY_MS)
       autoClaimTimer.unref?.()

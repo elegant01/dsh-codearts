@@ -445,7 +445,7 @@ export function makeSharedSecret(): string {
  */
 export const MANUAL_ACCOUNT_ID = 'manual'
 
-/** 设置界面输入并本地落盘的 AK/SK 凭证（与 OAuth 二选一，OAuth 优先）。 */
+/** 设置界面输入并本地落盘的 AK/SK 凭证（与 OAuth 账号共存，各自按启用开关参与轮转）。 */
 export interface CodeArtsAkskCredential {
   accessKeyId: string
   secretAccessKey: string
@@ -488,7 +488,7 @@ export interface CodeArtsAccountSummary {
   source?: 'oauth' | 'aksk' | 'manual'
 }
 
-/** 是否 OAuth 凭证（用于「AK/SK 与 OAuth 二选一，OAuth 优先」的判定）。 */
+/** 是否 OAuth 凭证（用于账号来源与启用模式的判定）。 */
 export function isOAuthCredential(cred: CodeArtsCredential): boolean {
   return (typeof cred.refreshToken === 'string' && cred.refreshToken !== '')
     || cred.dpopPrivateKey !== undefined
@@ -975,32 +975,35 @@ export class CodeArtsAccountStore {
     return this._writeChain
   }
 
-  /** 按展示顺序返回生效账号摘要（OAuth 优先；无 OAuth 时 AK/SK 生效）。 */
+  /**
+   * 按展示顺序返回账号摘要：OAuth / 手工账号按存储顺序在前，虚拟 AK/SK 账号在后。
+   *
+   * OAuth 与 AK/SK 是**共存**的多账号，各自按启用开关参与轮转，没有固定优先级。
+   */
   async list(): Promise<CodeArtsAccountSummary[]> {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
     const stored = doc.order
       .filter(id => doc.accounts[id] !== undefined)
       .map(id => summarizeAccount(id, doc.accounts[id] as CodeArtsCredential))
-    const oauth = stored.filter(account => account.source === 'oauth')
-    // Keep legacy manual-token entries visible alongside OAuth (existing behavior);
-    // only AK/SK is mutually exclusive with OAuth.
-    if (oauth.length > 0) return stored
-    if (doc.aksk !== undefined) return [summarizeAksk(doc.aksk)]
-    return stored
+    if (doc.aksk === undefined) return stored
+    return [...stored, summarizeAksk(doc.aksk)]
   }
 
   /**
-   * 生效账号 id：存在 OAuth 账号时只返回 OAuth 账号；否则有 AK/SK 时返回虚拟
-   * `aksk` 账号；两者都没有时退回旧的手工 token 降级账号（行为兼容）。
+   * 参与调度的账号 id：OAuth 账号在前，虚拟 `aksk` 账号在后。
+   *
+   * 两者共存后，暂停所有 OAuth 账号时账号池会自动落到 AK/SK；没有任何
+   * OAuth / AK/SK 时退回旧的手工 token 降级账号（行为兼容）。
    */
   async ids(): Promise<string[]> {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
     const stored = doc.order.filter(id => doc.accounts[id] !== undefined)
     const oauth = stored.filter(id => isOAuthAccount(id, doc.accounts[id] as CodeArtsCredential))
-    if (oauth.length > 0) return oauth
-    if (doc.aksk !== undefined) return [AKSK_ACCOUNT_ID]
+    const ids = [...oauth]
+    if (doc.aksk !== undefined) ids.push(AKSK_ACCOUNT_ID)
+    if (ids.length > 0) return ids
     return stored
   }
 
@@ -1020,15 +1023,21 @@ export class CodeArtsAccountStore {
     return doc.accounts[ids[0] as string]
   }
 
-  /** 当前生效的认证来源：OAuth 优先，其次本地保存的 AK/SK。 */
-  async authMode(): Promise<'oauth' | 'aksk' | 'none'> {
+  /**
+   * 当前启用的认证来源，完全由账号开关（`paused`）决定：
+   * `mixed` = OAuth 与 AK/SK 同时启用，两者都参与轮转，没有优先级。
+   */
+  async authMode(): Promise<'oauth' | 'aksk' | 'mixed' | 'none'> {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
-    for (const id of doc.order) {
+    const oauthEnabled = doc.order.some(id => {
       const cred = doc.accounts[id]
-      if (cred !== undefined && isOAuthAccount(id, cred)) return 'oauth'
-    }
-    if (doc.aksk !== undefined) return 'aksk'
+      return cred !== undefined && isOAuthAccount(id, cred) && cred.paused !== true
+    })
+    const akskEnabled = doc.aksk !== undefined && doc.aksk.paused !== true
+    if (oauthEnabled && akskEnabled) return 'mixed'
+    if (oauthEnabled) return 'oauth'
+    if (akskEnabled) return 'aksk'
     return 'none'
   }
 
@@ -1038,10 +1047,10 @@ export class CodeArtsAccountStore {
     const doc = this._doc as CodeArtsAccountDocument
     const aksk = doc.aksk
     if (aksk === undefined) return { configured: false, active: false }
-    const mode = await this.authMode()
     return {
       configured: true,
-      active: mode === 'aksk',
+      // active = 参与轮转（未被暂停），与「当前首选模式」无关：OAuth 与 AK/SK 共存。
+      active: aksk.paused !== true,
       accessKeyIdMasked: maskedAccessKeyId(aksk.accessKeyId),
       ...(aksk.label === undefined ? {} : { label: aksk.label }),
     }

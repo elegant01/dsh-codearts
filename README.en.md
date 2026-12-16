@@ -11,10 +11,10 @@ Brings Huawei Cloud CodeArts into DeepSeek Harness (DSH), so the models CodeArts
   browser finishes authorization and the credential is stored automatically — no keys to
   copy by hand.
 - **AK/SK sign-in (UI input)**: enter a Huawei Cloud AK/SK (optional temporary Security
-  Token and label) in the card; it is stored locally with 0600 permissions. It is mutually
-  exclusive with OAuth and **OAuth takes priority** — while any OAuth account exists only
-  OAuth is used; once all OAuth accounts are removed, AK/SK becomes active. Environment
-  variables and shell profiles are not read.
+  Token and label) in the card; it is stored locally with 0600 permissions. It **coexists
+  with OAuth accounts**, each with its own enable switch. Turning OAuth off lets AK/SK join
+  rotation immediately; with both on, both are used. Environment variables and shell
+  profiles are not read.
 - **Anthropic Messages compatibility**: the internal loopback shim also serves
   `POST /anthropic/v1/messages` (streaming and non-streaming) and the pi-ai adapter defaults
   to `anthropic-messages` (config `apiProtocol` falls back to `openai-completions`).

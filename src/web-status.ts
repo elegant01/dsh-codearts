@@ -326,8 +326,8 @@ export interface CodeArtsWebStatus {
   status: 'signed-in' | 'signed-out' | 'expired'
   label?: string
   storedAt?: number
-  /** 当前生效认证来源：OAuth 优先，其次本地保存的 AK/SK。 */
-  authMode?: 'oauth' | 'aksk' | 'none'
+  /** 当前启用的认证来源；OAuth 与 AK/SK 同时启用时为 `mixed`。 */
+  authMode?: 'oauth' | 'aksk' | 'mixed' | 'none'
   /** 本地保存的 AK/SK 状态（永远不包含 SK）。 */
   aksk?: {
     configured: boolean

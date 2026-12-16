@@ -163,15 +163,23 @@ describe('local AK/SK credential store', () => {
     })
   })
 
-  it('gives OAuth priority and falls back to AK/SK once all OAuth accounts are removed', async () => {
+  it('coexists with OAuth accounts and switches to AK/SK when OAuth is paused', async () => {
     await store.setAksk('AKIDTEST123456', 'SECRET-VALUE')
     await store.upsert(oauthCredential('uid-a'))
 
-    expect(await store.authMode()).toBe('oauth')
-    expect(await store.ids()).toEqual(['uid-a'])
-    expect((await store.list()).map(account => account.id)).toEqual(['uid-a'])
-    expect(await store.akskStatus()).toMatchObject({ configured: true, active: false })
+    // Both enabled: both are in the pool; no OAuth-only exclusivity.
+    expect(await store.authMode()).toBe('mixed')
+    expect(await store.ids()).toEqual(['uid-a', AKSK_ACCOUNT_ID])
+    expect((await store.list()).map(account => account.id)).toEqual(['uid-a', AKSK_ACCOUNT_ID])
+    expect(await store.akskStatus()).toMatchObject({ configured: true, active: true })
+    expect(await store.dispatchIds()).toEqual(['uid-a', AKSK_ACCOUNT_ID])
 
+    // Turn the OAuth account off via its switch: AK/SK must be dispatched.
+    await store.setPaused('uid-a', true)
+    expect(await store.authMode()).toBe('aksk')
+    expect(await store.dispatchIds()).toEqual([AKSK_ACCOUNT_ID])
+
+    // Removing OAuth leaves AK/SK as the sole account.
     await store.remove('uid-a')
     expect(await store.authMode()).toBe('aksk')
     expect(await store.ids()).toEqual([AKSK_ACCOUNT_ID])
@@ -370,5 +378,58 @@ describe('AK/SK request headers (no STS token)', () => {
     expect(capturedHeaders[0]?.['x-auth-token']).toBeUndefined()
     expect(capturedHeaders[0]?.['x-security-token']).toBeUndefined()
     expect(capturedHeaders[0]?.['authorization']).toMatch(/^SDK-HMAC-SHA256 Access=AKIDTEST,/)
+  })
+
+  it('dispatches AK/SK when the only OAuth account is switched off', async () => {
+    await store.setAksk('AKIDAKSK', 'SKAKSK')
+    await store.upsert(oauthCredential('uid-a'))
+    await store.setPaused('uid-a', true)
+    expect(await store.dispatchIds()).toEqual([AKSK_ACCOUNT_ID])
+
+    let captured: Record<string, string> = {}
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: { headers?: Record<string, string> }) => {
+      captured = init?.headers ?? {}
+      return sseResponse([
+        'data: {"choices":[{"index":0,"delta":{"content":"aksk"},"finish_reason":null}]}\n\n',
+        'data: [DONE]\n\n',
+      ])
+    }))
+    const shim = createCodeArtsShim({
+      store,
+      catalog: {
+        current: () => [{ id: 'GLM-5.2', name: 'GLM-5.2', contextWindow: 128_000, maxTokens: 8_000, supportsImages: true }],
+      } as never,
+    })
+    await shim.ready
+    try {
+      const port = Number(new URL(shim.baseUrl()).port)
+      const response = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+        const payload = JSON.stringify({ model: 'GLM-5.2', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+        const req = httpRequest({
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: {
+            host: `127.0.0.1:${port}`,
+            authorization: `Bearer ${shim.token()}`,
+            'content-type': 'application/json',
+          },
+        }, res => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk: Buffer) => chunks.push(chunk))
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }))
+        })
+        req.on('error', reject)
+        req.write(payload)
+        req.end()
+      })
+      expect(response.status).toBe(200)
+      expect(response.text).toContain('"content":"aksk"')
+      expect(captured['x-auth-token']).toBeUndefined()
+      expect(captured['authorization']).toMatch(/^SDK-HMAC-SHA256 Access=AKIDAKSK,/)
+    } finally {
+      await shim.close()
+    }
   })
 })
