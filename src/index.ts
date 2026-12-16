@@ -238,7 +238,7 @@ export interface Config {
    */
   queueWaitUntilReady?: boolean
   /**
-   * SM4-GCM 传输加密（参考 CodeArts CLI 26.11.33）。缺省 = **关**。
+   * SM4-GCM 传输加密（参考 CodeArts CLI 26.12.5）。缺省 = **关**。
    *
    * 打开后 OpenAI 与 Anthropic 两条入站协议发出的上游聊天请求都会先协商
    * P-256 会话密钥并加密请求体、解密响应；协商/加密失败自动回退明文。

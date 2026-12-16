@@ -271,6 +271,7 @@ describe('upstream raw records', () => {
       model_id: 'GLM-5.2',
       model_name: 'GLM-5.2',
       model_desc: '最新旗舰模型',
+      model_mode: 'fastmode',
       model_category: '文本生成',
       model_sku: 'sku-1',
       provider: 'glm',

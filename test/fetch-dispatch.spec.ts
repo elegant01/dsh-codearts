@@ -128,7 +128,7 @@ describe('outbound requests never carry a Request object', () => {
     expect(text).toContain('pong')
   })
 
-  it('attaches the CLI 26.11.33 tracing/risk headers to a chat request', async () => {
+  it('attaches the CLI 26.12.5 tracing/risk headers to a chat request', async () => {
     const calls = foreignFetch(() => sse([
       'data: {"choices":[{"index":0,"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\n',
       'data: [DONE]\n\n',
@@ -150,7 +150,7 @@ describe('outbound requests never carry a Request object', () => {
     expect(headers['x-ot-session-id']).toBe(headers['user-session-id'])
     expect(headers['x-session-affinity']).toBe(headers['user-session-id'])
     expect(headers['x-ot-client-type']).toBe('CLI')
-    expect(headers['x-ot-client-version']).toBe('26.11.33')
+    expect(headers['x-ot-client-version']).toBe('26.12.5')
     expect(headers['x-ot-function']).toBe('agent-tui')
     expect(headers['client-ip']).toBeTruthy()
     expect(headers['user-msg-id']).toMatch(/^msg_[0-9a-f]{24}$/)

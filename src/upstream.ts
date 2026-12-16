@@ -122,14 +122,14 @@ function randomTraceId(): string {
 }
 
 /**
- * CodeArts CLI 26.11.33 risk-control / tracing headers.
+ * CodeArts CLI 26.12.5 risk-control / tracing headers.
  *
  * These are the exact headers the official CLI attaches to chat requests. They
  * are signed in plaintext mode and attached after signing in encrypted mode,
  * matching the CLI (see `transport-security.ts`).
  */
 const CODEARTS_CLIENT_TYPE = 'CLI'
-const CODEARTS_CLIENT_VERSION = '26.11.33'
+const CODEARTS_CLIENT_VERSION = '26.12.5'
 const CODEARTS_CLIENT_FUNCTION = 'agent-tui'
 const CODEARTS_ORIGIN_URL = 'https://github.com/elegant01/dsh-codearts'
 const MESSAGE_END = '<|message_end|>'
@@ -803,10 +803,23 @@ export const TPM_LIMIT_CODE = 'InferHub.ModelArts.81111.429'
 
 const MODEL_RATE_CODE = /InferHub\.ModelArts\.\d+\.429/
 const MODEL_RATE_TEXT = /tpm limit|rate limit|too many requests/i
+const UPSTREAM_RATE_LIMIT_PATTERNS = [/ModelArts\.811(01|14)/i, /rate limit is \d/i]
+
+/**
+ * 上游模型级限流（TPM/RPM）：`ModelArts.81101` / `ModelArts.81114`。
+ *
+ * 参考项目 v1.2.1 起把这类错误统一识别为可重试的 429
+ * `codearts_upstream_rate_limit`，避免客户端把上游的 provider code 当成不可重试错误。
+ */
+export function isUpstreamRateLimit(text: string): boolean {
+  return UPSTREAM_RATE_LIMIT_PATTERNS.some(pattern => pattern.test(text))
+}
 
 export function isTpmLimit(result: ChatResult): boolean {
   if (result.ok) return false
-  return MODEL_RATE_CODE.test(result.message) || MODEL_RATE_TEXT.test(result.message)
+  return isUpstreamRateLimit(result.message)
+    || MODEL_RATE_CODE.test(result.message)
+    || MODEL_RATE_TEXT.test(result.message)
 }
 
 /** 撞到这几类限流/排队都值得原地等，而不是直接甩给 pi-ai 重试。 */
@@ -1084,6 +1097,7 @@ function classify(status: number, message: string): UpstreamErrorKind {
   if (status === 402) return 'hard_credit'
   // 网关 429 的窗口是 1 分钟，比后端软限流长，冷却必须分开（issue #22 后续）。
   if (isGatewayThrottle(message)) return 'gate_rate'
+  if (isUpstreamRateLimit(message)) return 'soft_rate'
   if (status === 429) return 'soft_rate'
   if (status === 404) return 'not_found'
   if (status >= 500) return 'server'

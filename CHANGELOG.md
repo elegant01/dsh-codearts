@@ -21,7 +21,7 @@
   `X-Security-Token`），每日签到自动跳过并提示。
 - 新增配置项：`apiProtocol`（默认 `anthropic-messages`）、`anthropicModel`、`visionModel`
   （后两者默认 `glm-5.3-flash`）。
-- **SM4-GCM 传输加密（参考 CodeArts CLI 26.11.33）**：卡片「显示」页新增「传输加密（SM4-GCM）」
+- **SM4-GCM 传输加密（参考 CodeArts CLI 26.12.5）**：卡片「显示」页新增「传输加密（SM4-GCM）」
   开关（配置 `transportEncrypt`，**默认关闭**，OpenAI 与 Anthropic 两条协议共用）。打开后
   聊天请求先做 P-256 ECDH 密钥交换，SM4-GCM 加密请求体（AAD `METHOD|pathname|timestamp`）、
   逐帧解密加密 SSE（AAD `keyId|frameIndex`），会话密钥缓存并在到期前 5 分钟刷新；协商、
@@ -29,7 +29,7 @@
 - **响应兜底**：清理上游 `"<|message_end|>"` 控制符；模型把最终答案只放进
   `reasoning_content` 时回填为正文；上游缺 `finish_reason` 时补 `stop`/`tool_calls`，
   避免客户端一直转圈或重试。
-- **CLI 26.11.33 风控/追踪头**：聊天请求补齐 `x-ot-trace-id`、`x-ot-span-id`、
+- **CLI 26.12.5 风控/追踪头**：聊天请求补齐 `x-ot-trace-id`、`x-ot-span-id`、
   `x-snap-traceid`、session/affinity、plugin/ide 版本、`client-ip`、`user-msg-id`、
   `created-time`、`model-id/name` 等官方客户端头，并设置独立 `user-agent`；明文模式
   风险头计入签名，加密模式在签名后追加，`user-agent` 两模式均在签名后设置。
@@ -46,6 +46,10 @@
 
 ### 修复
 
+- **对齐参考项目 opencode-codearts v1.2.5（CLI 26.12.5）**：风控追踪头版本升级到
+  `x-ot-client-version` / `plugin-version: 26.12.5`；新增 `ModelArts.81101/81114` 模型级
+  TPM/RPM 限流识别，最终错误归一化为可重试的 429 `codearts_upstream_rate_limit`（带
+  `Retry-After`）；模型原始记录中的 `model_mode` 等字段继续原样保留。
 - **多账号：AK/SK 与 OAuth 不再互斥**：AK/SK 虚拟账号始终出现在账号列表并拥有启用/置顶/删除开关，
   与 OAuth 账号一起参与轮转；暂停全部 OAuth 账号后 AK/SK 立即接替，不再出现「关闭 OAuth 后仍无账号可用」。
   认证模式新增 `mixed`（两者同时启用），签到与 OAuth 保活只针对启用中的 OAuth 账号。

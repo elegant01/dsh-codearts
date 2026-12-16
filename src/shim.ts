@@ -38,6 +38,7 @@ import {
   isQueueReject,
   isQueueRejectText,
   isTpmLimit,
+  isUpstreamRateLimit,
   learnContextWindow,
   learnedContextWindowFor,
   MAX_TOKENS_FLOOR,
@@ -179,10 +180,15 @@ function writeJson(res: ServerResponse, status: number, body: unknown, extra?: R
 }
 
 function writeOpenAIError(res: ServerResponse, status: number, kind: string, message: string): void {
+  // Align with upstream's model-level TPM/RPM wording while keeping the 429
+  // retryable shape; Anthropic already maps this kind to rate_limit_error.
+  const code = kind === 'soft_rate' && isUpstreamRateLimit(message)
+    ? 'codearts_upstream_rate_limit'
+    : kind
   writeJson(
     res,
     status,
-    { error: { message, type: kind, code: kind } },
+    { error: { message, type: kind, code } },
     status === 429 ? { 'Retry-After': '1' } : undefined,
   )
 }
