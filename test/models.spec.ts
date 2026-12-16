@@ -263,6 +263,58 @@ describe('withMaxTokensOverride', () => {
   })
 })
 
+describe('upstream raw records', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('keeps every raw builtin field through discovery, merge and parameter backfill', async () => {
+    const builtin = {
+      model_id: 'GLM-5.2',
+      model_name: 'GLM-5.2',
+      model_desc: '最新旗舰模型',
+      model_mode: 'fastmode',
+      model_category: '文本生成',
+      model_sku: 'sku-1',
+      provider: 'glm',
+      channel_source: 'builtin',
+      enable: true,
+      display_enabled: true,
+      supports_images: true,
+      context_window: 202_752,
+      max_tokens: 65_536,
+      credit: [{ time_slot_id: 'default', ratio_display: '0.18x' }],
+      time_slots: [{ id: 'default' }],
+      intervals: [{ start: 0, end: 24 }],
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const url = String(input)
+      if (url.includes('/v1/model/builtin')) {
+        return new Response(JSON.stringify({
+          count: 2,
+          builtinModels: [
+            builtin,
+            { model_id: 'hidden', model_name: 'hidden', enable: true, display_enabled: false },
+          ],
+        }), { status: 200 })
+      }
+      if (url.includes('/api/v1/gateway/config')) {
+        return new Response(JSON.stringify({ error_code: '0000', result: { models: [] } }), { status: 200 })
+      }
+      return new Response('', { status: 404 })
+    }))
+
+    const discovered = await fetchModels({
+      token: 'sts',
+      accessKeyId: 'AKID',
+      secretAccessKey: 'SK',
+      securityToken: 'sts',
+    })
+    const model = discovered.models.find(item => item.id === 'GLM-5.2')
+    expect(model?.upstream).toEqual(builtin)
+    // display_enabled=false 的模型与参考实现一致：不展示。
+    expect(discovered.models.some(item => item.id === 'hidden')).toBe(false)
+  })
+})
+
 describe('backfillParams', () => {
   const params = [model('OpenPangu-2.0-Pro', { name: 'OpenPangu 2.0 Pro', contextWindow: 32_000, maxTokens: 4_000 })]
 
@@ -302,6 +354,15 @@ describe('backfillParams', () => {
     const filled = backfillParams([model('OpenPangu-2.0-Pro', { contextWindow: 0, maxTokens: 0 })], params)
     expect(filled[0]?.contextWindow).toBe(32_000)
     expect(filled[0]?.contextWindowKnown).toBeUndefined()
+  })
+
+  it('carries the raw upstream record through parameter backfill', () => {
+    const upstream = { model_desc: '旗舰', credit: [{ ratio_display: '0.18x' }] }
+    const filled = backfillParams(
+      [model('OpenPangu-2.0-Pro', { contextWindow: 0, maxTokens: 0, upstream })],
+      params,
+    )
+    expect(filled[0]?.upstream).toEqual(upstream)
   })
 })
 

@@ -445,12 +445,29 @@ export function makeSharedSecret(): string {
  */
 export const MANUAL_ACCOUNT_ID = 'manual'
 
+/** 设置界面输入并本地落盘的 AK/SK 凭证（与 OAuth 账号共存，各自按启用开关参与轮转）。 */
+export interface CodeArtsAkskCredential {
+  accessKeyId: string
+  secretAccessKey: string
+  /** 可选：临时 STS security token（配合临时 AK/SK）。 */
+  securityToken?: string
+  label?: string
+  storedAt?: number
+  paused?: boolean
+  pinned?: boolean
+}
+
+/** AK/SK 生效时在账号池中使用的虚拟账号 id。 */
+export const AKSK_ACCOUNT_ID = 'aksk'
+
 /** 账号集合文档（`.codearts-accounts.json`）。 */
 export interface CodeArtsAccountDocument {
   version: 1
   /** 展示顺序。 */
   order: string[]
   accounts: Record<string, CodeArtsCredential>
+  /** 设置界面输入的 AK/SK（只有没有 OAuth 账号时才生效）。 */
+  aksk?: CodeArtsAkskCredential
 }
 
 export interface CodeArtsAccountSummary {
@@ -467,6 +484,54 @@ export interface CodeArtsAccountSummary {
   paused: boolean
   /** 用户置顶（轮转优先）。 */
   pinned: boolean
+  /** 凭证来源（oauth / aksk / manual）。 */
+  source?: 'oauth' | 'aksk' | 'manual'
+}
+
+/** 是否 OAuth 凭证（用于账号来源与启用模式的判定）。 */
+export function isOAuthCredential(cred: CodeArtsCredential): boolean {
+  return (typeof cred.refreshToken === 'string' && cred.refreshToken !== '')
+    || cred.dpopPrivateKey !== undefined
+    || (typeof cred.clientId === 'string' && cred.clientId !== '')
+}
+
+/** 只显示 AK 的首尾，SK 永不返回。 */
+export function maskedAccessKeyId(accessKeyId: string): string {
+  const value = accessKeyId.trim()
+  if (value.length <= 6) return '****'
+  return `${value.slice(0, 4)}****${value.slice(-2)}`
+}
+
+function isOAuthAccount(id: string, cred: CodeArtsCredential): boolean {
+  return id !== MANUAL_ACCOUNT_ID && isOAuthCredential(cred)
+}
+
+function akskCredential(aksk: CodeArtsAkskCredential): CodeArtsCredential {
+  return {
+    token: aksk.securityToken ?? '',
+    accessKeyId: aksk.accessKeyId,
+    secretAccessKey: aksk.secretAccessKey,
+    ...(aksk.label === undefined ? {} : { label: aksk.label }),
+    ...(aksk.storedAt === undefined ? {} : { storedAt: aksk.storedAt }),
+    ...(aksk.paused === true ? { paused: true } : {}),
+    ...(aksk.pinned === true ? { pinned: true } : {}),
+  }
+}
+
+function summarizeAksk(aksk: CodeArtsAkskCredential): CodeArtsAccountSummary {
+  const label = typeof aksk.label === 'string' && aksk.label.trim() !== ''
+    ? aksk.label.trim()
+    : maskedAccessKeyId(aksk.accessKeyId)
+  return {
+    id: AKSK_ACCOUNT_ID,
+    label,
+    ...(aksk.storedAt === undefined ? {} : { storedAt: aksk.storedAt }),
+    stale: false,
+    signable: true,
+    paused: aksk.paused === true,
+    pinned: aksk.pinned === true,
+    source: 'aksk',
+  }
 }
 
 export function codeartsAccountsPath(home?: string): string {
@@ -532,6 +597,7 @@ export function summarizeAccount(id: string, cred: CodeArtsCredential): CodeArts
       typeof cred.secretAccessKey === 'string' && cred.secretAccessKey !== '',
     paused: cred.paused === true,
     pinned: cred.pinned === true,
+    source: isOAuthAccount(id, cred) ? 'oauth' : 'manual',
   }
 }
 
@@ -795,6 +861,23 @@ class AccountSlot {
  * 导出给守护进程（`keeper-main.ts`）用：它跑在 DSH 之外的独立进程里，只做「读文档 →
  * 续期 → 写回」这一件事，不需要 `CodeArtsAccountStore` 那套槽位/冷却/单飞状态。
  */
+function parseAkskCredential(value: unknown): CodeArtsAkskCredential | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const accessKeyId = typeof record.accessKeyId === 'string' ? record.accessKeyId.trim() : ''
+  const secretAccessKey = typeof record.secretAccessKey === 'string' ? record.secretAccessKey.trim() : ''
+  if (accessKeyId === '' || secretAccessKey === '') return undefined
+  const out: CodeArtsAkskCredential = { accessKeyId, secretAccessKey }
+  if (typeof record.securityToken === 'string' && record.securityToken.trim() !== '') {
+    out.securityToken = record.securityToken.trim()
+  }
+  if (typeof record.label === 'string' && record.label.trim() !== '') out.label = record.label.trim()
+  if (typeof record.storedAt === 'number' && Number.isFinite(record.storedAt)) out.storedAt = record.storedAt
+  if (record.paused === true) out.paused = true
+  if (record.pinned === true) out.pinned = true
+  return out
+}
+
 export async function readAccountDocument(path: string): Promise<CodeArtsAccountDocument | undefined> {
   try {
     const parsed = JSON.parse(await readFile(path, 'utf8')) as Partial<CodeArtsAccountDocument>
@@ -805,7 +888,8 @@ export async function readAccountDocument(path: string): Promise<CodeArtsAccount
       : []
     // 防御：文档里存在但不在 order 中的账号也要列出来。
     for (const id of Object.keys(accounts)) if (!order.includes(id)) order.push(id)
-    return { version: 1, order, accounts }
+    const aksk = parseAkskCredential(parsed.aksk)
+    return { version: 1, order, accounts, ...(aksk === undefined ? {} : { aksk }) }
   } catch {
     return undefined
   }
@@ -891,30 +975,119 @@ export class CodeArtsAccountStore {
     return this._writeChain
   }
 
-  /** 按展示顺序返回账号摘要。 */
+  /**
+   * 按展示顺序返回账号摘要：OAuth / 手工账号按存储顺序在前，虚拟 AK/SK 账号在后。
+   *
+   * OAuth 与 AK/SK 是**共存**的多账号，各自按启用开关参与轮转，没有固定优先级。
+   */
   async list(): Promise<CodeArtsAccountSummary[]> {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
-    return doc.order
+    const stored = doc.order
       .filter(id => doc.accounts[id] !== undefined)
-      .map(id => summarizeAccount(id, doc.accounts[id]))
+      .map(id => summarizeAccount(id, doc.accounts[id] as CodeArtsCredential))
+    if (doc.aksk === undefined) return stored
+    return [...stored, summarizeAksk(doc.aksk)]
   }
 
+  /**
+   * 参与调度的账号 id：OAuth 账号在前，虚拟 `aksk` 账号在后。
+   *
+   * 两者共存后，暂停所有 OAuth 账号时账号池会自动落到 AK/SK；没有任何
+   * OAuth / AK/SK 时退回旧的手工 token 降级账号（行为兼容）。
+   */
   async ids(): Promise<string[]> {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
-    return doc.order.filter(id => doc.accounts[id] !== undefined)
+    const stored = doc.order.filter(id => doc.accounts[id] !== undefined)
+    const oauth = stored.filter(id => isOAuthAccount(id, doc.accounts[id] as CodeArtsCredential))
+    const ids = [...oauth]
+    if (doc.aksk !== undefined) ids.push(AKSK_ACCOUNT_ID)
+    if (ids.length > 0) return ids
+    return stored
   }
 
   async credential(id: string): Promise<CodeArtsCredential | undefined> {
     await this.loaded()
-    return (this._doc as CodeArtsAccountDocument).accounts[id]
+    const doc = this._doc as CodeArtsAccountDocument
+    if (id === AKSK_ACCOUNT_ID) return doc.aksk === undefined ? undefined : akskCredential(doc.aksk)
+    return doc.accounts[id]
   }
 
   /** 首个账号——卡片顶部与 CLI 的「当前」。 */
   async current(): Promise<CodeArtsCredential | undefined> {
     const ids = await this.ids()
-    return ids.length === 0 ? undefined : (this._doc as CodeArtsAccountDocument).accounts[ids[0]]
+    if (ids.length === 0) return undefined
+    const doc = this._doc as CodeArtsAccountDocument
+    if (ids[0] === AKSK_ACCOUNT_ID) return doc.aksk === undefined ? undefined : akskCredential(doc.aksk)
+    return doc.accounts[ids[0] as string]
+  }
+
+  /**
+   * 当前启用的认证来源，完全由账号开关（`paused`）决定：
+   * `mixed` = OAuth 与 AK/SK 同时启用，两者都参与轮转，没有优先级。
+   */
+  async authMode(): Promise<'oauth' | 'aksk' | 'mixed' | 'none'> {
+    await this.loaded()
+    const doc = this._doc as CodeArtsAccountDocument
+    const oauthEnabled = doc.order.some(id => {
+      const cred = doc.accounts[id]
+      return cred !== undefined && isOAuthAccount(id, cred) && cred.paused !== true
+    })
+    const akskEnabled = doc.aksk !== undefined && doc.aksk.paused !== true
+    if (oauthEnabled && akskEnabled) return 'mixed'
+    if (oauthEnabled) return 'oauth'
+    if (akskEnabled) return 'aksk'
+    return 'none'
+  }
+
+  /** 本地保存的 AK/SK（是否存在、掩码 AK；永远不返回 SK）。 */
+  async akskStatus(): Promise<{ configured: boolean; active: boolean; accessKeyIdMasked?: string; label?: string }> {
+    await this.loaded()
+    const doc = this._doc as CodeArtsAccountDocument
+    const aksk = doc.aksk
+    if (aksk === undefined) return { configured: false, active: false }
+    return {
+      configured: true,
+      // active = 参与轮转（未被暂停），与「当前首选模式」无关：OAuth 与 AK/SK 共存。
+      active: aksk.paused !== true,
+      accessKeyIdMasked: maskedAccessKeyId(aksk.accessKeyId),
+      ...(aksk.label === undefined ? {} : { label: aksk.label }),
+    }
+  }
+
+  /** 保存设置界面输入的 AK/SK（0600 落盘到账号文档）。 */
+  async setAksk(
+    accessKeyId: string,
+    secretAccessKey: string,
+    options: { securityToken?: string; label?: string } = {},
+  ): Promise<void> {
+    await this.loaded()
+    const doc = this._doc as CodeArtsAccountDocument
+    const ak = accessKeyId.trim()
+    const sk = secretAccessKey.trim()
+    if (ak === '' || sk === '') throw new Error('accessKeyId and secretAccessKey are required')
+    doc.aksk = {
+      accessKeyId: ak,
+      secretAccessKey: sk,
+      ...(options.securityToken !== undefined && options.securityToken.trim() !== ''
+        ? { securityToken: options.securityToken.trim() }
+        : {}),
+      ...(options.label !== undefined && options.label.trim() !== ''
+        ? { label: options.label.trim() }
+        : {}),
+      storedAt: Date.now(),
+    }
+    await this.persistDoc()
+  }
+
+  /** 删除本地保存的 AK/SK（不影响 OAuth 账号）。 */
+  async clearAksk(): Promise<void> {
+    await this.loaded()
+    const doc = this._doc as CodeArtsAccountDocument
+    if (doc.aksk === undefined) return
+    delete doc.aksk
+    await this.persistDoc()
   }
 
   async hasCredential(): Promise<boolean> {
@@ -1008,6 +1181,13 @@ export class CodeArtsAccountStore {
   async remove(id: string): Promise<void> {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
+    if (id === AKSK_ACCOUNT_ID) {
+      if (doc.aksk !== undefined) {
+        delete doc.aksk
+        await this.persistDoc()
+      }
+      return
+    }
     this._slots.get(id)?.invalidate()
     this._slots.delete(id)
     delete doc.accounts[id]
@@ -1024,6 +1204,12 @@ export class CodeArtsAccountStore {
   async setPaused(id: string, paused: boolean): Promise<boolean> {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
+    if (id === AKSK_ACCOUNT_ID) {
+      if (doc.aksk === undefined) return false
+      doc.aksk = { ...doc.aksk, paused }
+      await this.persistDoc()
+      return true
+    }
     const cred = doc.accounts[id]
     if (cred === undefined) return false
     doc.accounts[id] = { ...cred, paused }
@@ -1038,6 +1224,12 @@ export class CodeArtsAccountStore {
   async setPinned(id: string, pinned: boolean): Promise<boolean> {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
+    if (id === AKSK_ACCOUNT_ID) {
+      if (doc.aksk === undefined) return false
+      doc.aksk = { ...doc.aksk, pinned }
+      await this.persistDoc()
+      return true
+    }
     const cred = doc.accounts[id]
     if (cred === undefined) return false
     doc.accounts[id] = { ...cred, pinned }
@@ -1059,7 +1251,9 @@ export class CodeArtsAccountStore {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
     const ids = await this.ids()
-    return ids.filter(id => doc.accounts[id]?.paused === true)
+    return ids.filter(id => id === AKSK_ACCOUNT_ID
+      ? doc.aksk?.paused === true
+      : doc.accounts[id]?.paused === true)
   }
 
   /** 置顶账号的 id 列表（给账号池排序用）。 */
@@ -1067,7 +1261,9 @@ export class CodeArtsAccountStore {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
     const ids = await this.ids()
-    return ids.filter(id => doc.accounts[id]?.pinned === true)
+    return ids.filter(id => id === AKSK_ACCOUNT_ID
+      ? doc.aksk?.pinned === true
+      : doc.accounts[id]?.pinned === true)
   }
 
   /** 清空全部账号（整体登出）。 */
@@ -1085,6 +1281,17 @@ export class CodeArtsAccountStore {
   /** 给 shim 用：解析某账号的签名材料（内部含续期）。 */
   async resolve(id: string): Promise<ResolvedCredential | undefined> {
     await this.loaded()
+    const doc = this._doc as CodeArtsAccountDocument
+    if (id === AKSK_ACCOUNT_ID) {
+      const aksk = doc.aksk
+      if (aksk === undefined) return undefined
+      return {
+        token: aksk.securityToken ?? '',
+        accessKeyId: aksk.accessKeyId,
+        secretAccessKey: aksk.secretAccessKey,
+        securityToken: aksk.securityToken ?? '',
+      }
+    }
     const first = this._slots.get(id)
     if (first === undefined) return undefined
     let cred = await first.ensureFresh()
@@ -1120,6 +1327,7 @@ export class CodeArtsAccountStore {
    */
   async forceRefresh(id: string, seenToken?: string): Promise<CodeArtsCredential | undefined> {
     await this.loaded()
+    if (id === AKSK_ACCOUNT_ID) return undefined
     let slot = this._slots.get(id)
     if (slot === undefined) return undefined
     // 别的请求已经换过凭证：拿新的去重试；但新凭证自己也是 stale 的话就别再试了。

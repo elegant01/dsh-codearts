@@ -10,6 +10,7 @@ import { CodeArtsUsageTracker } from '../src/usage.ts'
  */
 interface RawResponse {
   status: number
+  headers: Record<string, string | string[] | undefined>
   body: unknown
 }
 
@@ -37,7 +38,7 @@ function raw(port: number, options: {
         } catch {
           // Leave non-JSON bodies as text.
         }
-        resolve({ status: res.statusCode ?? 0, body })
+        resolve({ status: res.statusCode ?? 0, headers: res.headers, body })
       })
     })
     req.on('error', reject)
@@ -380,6 +381,42 @@ describe('queue gate is advisory', () => {
     expect(body).toContain('仍未轮到')
     expect(body).toContain('第 16 位')
     expect(body).toContain('[DONE]')
+  })
+
+  it('adds Retry-After: 1 to an OpenAI 429 error', async () => {
+    vi.stubGlobal('fetch', async () => new Response('upstream busy', { status: 429 }))
+    const local = createCodeArtsShim({
+      store: {
+        ids: async () => ['acct'],
+        pausedIds: async () => [],
+        pinnedIds: async () => [],
+        resolve: async () => ({ token: 'sts', accessKeyId: 'AK', secretAccessKey: 'SK', securityToken: 'sts' }),
+      } as never,
+      catalog: { current: () => CATALOG } as never,
+      cooldownWaitStepMs: 10,
+      cooldownWaitBudgetMs: 10,
+      gatewayCooldownMs: 10,
+    })
+    await local.ready
+    try {
+      const localPort = Number(new URL(local.baseUrl()).port)
+      const res = await raw(localPort, {
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: {
+          host: `127.0.0.1:${localPort}`,
+          authorization: `Bearer ${local.token()}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ model: 'GLM-5.2', stream: false, messages: [{ role: 'user', content: 'hi' }] }),
+      })
+      expect(res.status).toBe(429)
+      expect(res.headers['retry-after']).toBe('1')
+      expect((res.body as { error: { code: string } }).error.code).toBe('soft_rate')
+    } finally {
+      await local.close()
+      vi.unstubAllGlobals()
+    }
   })
 
   it('answers 400 with the upstream wording once queued retries run out', async () => {

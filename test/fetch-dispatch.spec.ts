@@ -128,6 +128,41 @@ describe('outbound requests never carry a Request object', () => {
     expect(text).toContain('pong')
   })
 
+  it('attaches the CLI 26.12.5 tracing/risk headers to a chat request', async () => {
+    const calls = foreignFetch(() => sse([
+      'data: {"choices":[{"index":0,"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ]))
+    const result = await chatStream(credential, {
+      url: `${SNAP_HOST}/api/v2/chat/completions`,
+      body: JSON.stringify({ model: 'GLM-5.2', messages: [{ role: 'user', content: 'hi' }], stream: true }),
+      model: 'GLM-5.2',
+      chatId: 'chat-1',
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) throw new Error(result.message)
+    await result.stream.cancel()
+
+    const headers = headerRecord(calls[0]!.init)
+    expect(headers['x-ot-trace-id']).toMatch(/^[0-9a-f]{32}$/)
+    expect(headers['x-ot-span-id']).toMatch(/^[0-9a-f]{16}$/)
+    expect(headers['x-snap-traceid']).toBe(`${headers['x-ot-trace-id']}_${headers['x-ot-span-id']}`)
+    expect(headers['x-ot-session-id']).toBe(headers['user-session-id'])
+    expect(headers['x-session-affinity']).toBe(headers['user-session-id'])
+    expect(headers['x-ot-client-type']).toBe('CLI')
+    expect(headers['x-ot-client-version']).toBe('26.12.5')
+    expect(headers['x-ot-function']).toBe('agent-tui')
+    expect(headers['client-ip']).toBeTruthy()
+    expect(headers['user-msg-id']).toMatch(/^msg_[0-9a-f]{24}$/)
+    expect(headers['x-message-id']).toBe(headers['user-msg-id'])
+    expect(headers['created-time']).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
+    expect(headers['model-id']).toBe('GLM-5.2')
+    expect(headers['model-name']).toBe('GLM-5.2')
+    expect(headers['user-agent']).toMatch(/^dsh-codearts\//)
+    // Plaintext mode: these headers are part of the signed request.
+    expect(headers.authorization).toMatch(/^SDK-HMAC-SHA256 /)
+  })
+
   it('queue status GET and the clearing DELETE go out as urls', async () => {
     const calls = foreignFetch(() => json('{"status":"working","queue_length":0,"queue_position":0,"message":""}'))
 

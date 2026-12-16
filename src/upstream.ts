@@ -14,8 +14,19 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
+import { networkInterfaces } from 'node:os'
 import { Readable } from 'node:stream'
 import { signRequest, type SignCredential } from './signer.ts'
+import { normalizeOpenAIChatBody } from './normalize.ts'
+import { CODEARTS_VERSION } from './version.ts'
+import {
+  decryptResponseStream,
+  encryptChatBody,
+  isEncryptedResponse,
+  negotiateSessionKey,
+  sessionKeyUsable,
+  type SessionKey,
+} from './transport-security.ts'
 import {
   backfillParams,
   isBenefitModel,
@@ -108,6 +119,75 @@ function hex32(): string {
 
 function randomTraceId(): string {
   return hex32()
+}
+
+/**
+ * CodeArts CLI 26.12.5 risk-control / tracing headers.
+ *
+ * These are the exact headers the official CLI attaches to chat requests. They
+ * are signed in plaintext mode and attached after signing in encrypted mode,
+ * matching the CLI (see `transport-security.ts`).
+ */
+const CODEARTS_CLIENT_TYPE = 'CLI'
+const CODEARTS_CLIENT_VERSION = '26.12.5'
+const CODEARTS_CLIENT_FUNCTION = 'agent-tui'
+const CODEARTS_ORIGIN_URL = 'https://github.com/elegant01/dsh-codearts'
+const MESSAGE_END = '<|message_end|>'
+/** Per-account SM4-GCM session keys; the key exchange is purely additive. */
+const transportKeyCache = new Map<string, SessionKey>()
+
+function stripMessageEnd(text: string): string {
+  return text.split(MESSAGE_END).join('')
+}
+
+function localIpv4(): string {
+  for (const addresses of Object.values(networkInterfaces())) {
+    for (const address of addresses ?? []) {
+      if (address.family === 'IPv4' && !address.internal) return address.address
+    }
+  }
+  return '127.0.0.1'
+}
+
+function modelDisplayName(id: string): string {
+  return STATIC_MODEL_MAP[id.toLowerCase()] ?? id
+}
+
+function encodeModelName(name: string): string {
+  if (!name || /%[0-9A-Fa-f]{2}/.test(name)) return name
+  return encodeURIComponent(name)
+}
+
+/** Tracing/telemetry headers emitted by the official CLI for one request. */
+function codeartsClientHeaders(sessionId: string, model: string): Record<string, string> {
+  const traceId = randomTraceId()
+  const spanId = randomBytes(8).toString('hex')
+  const messageId = `msg_${randomBytes(12).toString('hex')}`
+  const createdAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+  return {
+    'x-ot-trace-id': traceId,
+    'x-ot-span-id': spanId,
+    'x-snap-traceid': `${traceId}_${spanId}`,
+    'x-ot-session-id': sessionId,
+    'x-ot-parent-session-id': '',
+    'user-session-id': sessionId,
+    'x-session-affinity': sessionId,
+    'x-ot-function': CODEARTS_CLIENT_FUNCTION,
+    'x-ot-client-type': CODEARTS_CLIENT_TYPE,
+    'x-ot-client-version': CODEARTS_CLIENT_VERSION,
+    'plugin-name': CODEARTS_CLIENT_TYPE,
+    'plugin-version': CODEARTS_CLIENT_VERSION,
+    'ide-name': CODEARTS_CLIENT_TYPE,
+    'ide-version': '',
+    'x-language': 'zh-cn',
+    'x-remote-origin-url': CODEARTS_ORIGIN_URL,
+    'client-ip': localIpv4(),
+    'user-msg-id': messageId,
+    'x-message-id': messageId,
+    'created-time': createdAt,
+    'model-id': model,
+    'model-name': encodeModelName(modelDisplayName(model)),
+  }
 }
 
 interface OpenAIMessage {
@@ -580,6 +660,10 @@ export interface PreparedChatBody {
    * 不会出现「守卫说 40 万、报错说 39 万」的漂移。
    */
   promptTokens: number
+  /** Extra unsiged headers to add after signing (e.g. forwarded Anthropic version). */
+  extraHeaders?: Readonly<Record<string, string>>
+  /** Opt-in SM4-GCM transport encryption for this request (default off). */
+  transportEncrypt?: boolean
 }
 
 /**
@@ -602,14 +686,22 @@ export interface PreparedChatBody {
  * @param contextWindow 该模型的上下文窗口（来自 catalog）。传 0 表示不知道，
  *   此时只做上限钳制、不做「装不下」判断。
  */
-export function prepareChatBody(rawJson: string, contextWindow = 0): PreparedChatBody {
-  let parsed: Record<string, unknown> = {}
+export function prepareChatBody(
+  rawJson: string,
+  contextWindow = 0,
+  extraHeaders?: Readonly<Record<string, string>>,
+): PreparedChatBody {
+  const withExtra = extraHeaders === undefined ? {} : { extraHeaders }
+  let rawParsed: Record<string, unknown> = {}
   try {
-    parsed = JSON.parse(rawJson) as Record<string, unknown>
+    rawParsed = JSON.parse(rawJson) as Record<string, unknown>
   } catch {
     // 解析失败仍拼一个最小请求，让上游自己报错
-    return { url: `${SNAP_HOST}${EP_CHAT}`, body: rawJson, model: '', chatId: '', promptTokens: 0 }
+    return { url: `${SNAP_HOST}${EP_CHAT}`, body: rawJson, model: '', chatId: '', promptTokens: 0, ...withExtra }
   }
+  // Shared with the Anthropic transform output: developer role, max_completion_tokens,
+  // reasoning_effort aliases and object-form tool_choice (opencode-codearts decisions).
+  const parsed = normalizeOpenAIChatBody(rawParsed).body
   const model = typeof parsed.model === 'string' ? canonicalModel(parsed.model) : ''
   const chatId = conversationChatId(parsed)
 
@@ -659,6 +751,7 @@ export function prepareChatBody(rawJson: string, contextWindow = 0): PreparedCha
           model,
           chatId,
           promptTokens,
+          ...withExtra,
           error: `上下文放不下：${model} 的窗口是 ${contextWindow} tokens，本次请求（含 ${Array.isArray(body.messages) ? body.messages.length : 0} 条消息与工具定义）估算约 ${promptTokens} tokens，剩余不足 ${MIN_USEFUL_OUTPUT_TOKENS} tokens 的生成余量。请新建会话或改用上下文更大的模型；如果目录里的窗口值不准，可在设置里覆盖该模型的 contextWindow。`,
         }
       }
@@ -682,7 +775,7 @@ export function prepareChatBody(rawJson: string, contextWindow = 0): PreparedCha
   body.chat_id = chatId
   body.prompt_cache_key = chatId
   body.tool_stream = true
-  return { url: `${SNAP_HOST}${EP_CHAT}`, body: JSON.stringify(body), model, chatId, promptTokens }
+  return { url: `${SNAP_HOST}${EP_CHAT}`, body: JSON.stringify(body), model, chatId, promptTokens, ...withExtra }
 }
 
 /**
@@ -710,10 +803,23 @@ export const TPM_LIMIT_CODE = 'InferHub.ModelArts.81111.429'
 
 const MODEL_RATE_CODE = /InferHub\.ModelArts\.\d+\.429/
 const MODEL_RATE_TEXT = /tpm limit|rate limit|too many requests/i
+const UPSTREAM_RATE_LIMIT_PATTERNS = [/ModelArts\.811(01|14)/i, /rate limit is \d/i]
+
+/**
+ * 上游模型级限流（TPM/RPM）：`ModelArts.81101` / `ModelArts.81114`。
+ *
+ * 参考项目 v1.2.1 起把这类错误统一识别为可重试的 429
+ * `codearts_upstream_rate_limit`，避免客户端把上游的 provider code 当成不可重试错误。
+ */
+export function isUpstreamRateLimit(text: string): boolean {
+  return UPSTREAM_RATE_LIMIT_PATTERNS.some(pattern => pattern.test(text))
+}
 
 export function isTpmLimit(result: ChatResult): boolean {
   if (result.ok) return false
-  return MODEL_RATE_CODE.test(result.message) || MODEL_RATE_TEXT.test(result.message)
+  return isUpstreamRateLimit(result.message)
+    || MODEL_RATE_CODE.test(result.message)
+    || MODEL_RATE_TEXT.test(result.message)
 }
 
 /** 撞到这几类限流/排队都值得原地等，而不是直接甩给 pi-ai 重试。 */
@@ -991,6 +1097,7 @@ function classify(status: number, message: string): UpstreamErrorKind {
   if (status === 402) return 'hard_credit'
   // 网关 429 的窗口是 1 分钟，比后端软限流长，冷却必须分开（issue #22 后续）。
   if (isGatewayThrottle(message)) return 'gate_rate'
+  if (isUpstreamRateLimit(message)) return 'soft_rate'
   if (status === 429) return 'soft_rate'
   if (status === 404) return 'not_found'
   if (status >= 500) return 'server'
@@ -1106,58 +1213,169 @@ function openAIDone(): Uint8Array {
  */
 export async function chatStream(
   credential: CodeArtsResolved,
-  prepared: { url: string; body: string; model: string; chatId?: string },
+  prepared: {
+    url: string
+    body: string
+    model: string
+    chatId?: string
+    extraHeaders?: Readonly<Record<string, string>>
+    transportEncrypt?: boolean
+  },
   signal?: AbortSignal,
 ): Promise<ChatResult> {
-  const traceId = randomTraceId()
-  const bodyBuf = Buffer.from(prepared.body)
+  const pathname = new URL(prepared.url).pathname
   // 限时福利（免费套餐）模型必须带 maas_type: benefit 头，且要在签名前设置
   // （signer 会把请求里的所有 header 计入 SignedHeaders）。
   const benefit = isBenefitModel(prepared.model)
-  const req = new Request(prepared.url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
-      'x-snap-traceid': traceId,
-      'X-Language': 'zh-cn',
-      'app-id': 'CodeAgent3.0',
-      'is_confidential': 'false',
-      ...(benefit ? { 'maas_type': 'benefit' } : {}),
-    },
-    body: bodyBuf,
-  })
-  // 若具备 AK/SK 则叠加华为云 HMAC 签名（与官方一致）；仅有 security_token 也能用。
-  if (credential.accessKeyId && credential.secretAccessKey) {
-    const signCred: SignCredential = {
-      accessKeyId: credential.accessKeyId,
-      secretAccessKey: credential.secretAccessKey,
-      securityToken: credential.securityToken,
-    }
-    signRequest(req, bodyBuf, signCred)
-  }
-  // Chat-Id / Session-Id 必须在签名**之后**追加，否则会被计入 SignedHeaders，
-  // 网关可能拒签。上游按这组标识给会话计数与做 prompt cache 亲和：只把 chat_id
-  // 放在 body 里不够，头也得带上，否则每个请求照样各算一个会话。
-  if (prepared.chatId) {
-    req.headers.set('Chat-Id', prepared.chatId)
-    req.headers.set('Session-Id', sessionIdFor(prepared.chatId))
+  const sessionId = prepared.chatId === undefined || prepared.chatId === ''
+    ? `ses_${randomBytes(12).toString('hex')}`
+    : sessionIdFor(prepared.chatId)
+  const clientHeaders = codeartsClientHeaders(sessionId, prepared.model)
+  const signCred: SignCredential | undefined =
+    credential.accessKeyId !== undefined && credential.accessKeyId !== ''
+    && credential.secretAccessKey !== undefined && credential.secretAccessKey !== ''
+      ? {
+          accessKeyId: credential.accessKeyId,
+          secretAccessKey: credential.secretAccessKey,
+          securityToken: credential.securityToken,
+        }
+      : undefined
+  const plainHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+    ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+    ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
+    'app-id': 'CodeAgent3.0',
+    'is_confidential': 'false',
+    ...(benefit ? { 'maas_type': 'benefit' } : {}),
+    ...clientHeaders,
   }
 
-  let resp: Response
-  try {
-    resp = await dispatch(req, bodyBuf, signal)
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
+  const send = async (encrypted: SessionKey | null): Promise<Response> => {
+    let payload: string | Uint8Array = prepared.body
+    let encryptHeaders: Record<string, string> | undefined
+    if (encrypted !== null) {
+      const out = encryptChatBody(prepared.body, encrypted, 'POST', pathname)
+      payload = out.body
+      encryptHeaders = out.headers
+    }
+    const req = new Request(prepared.url, {
+      method: 'POST',
+      headers: encrypted === null ? plainHeaders : { 'Content-Type': 'application/octet-stream' },
+      body: payload,
+    })
+    // 若具备 AK/SK 则叠加华为云 HMAC 签名（与官方一致）；仅有 security_token 也能用。
+    if (signCred !== undefined) signRequest(req, Buffer.from(payload), signCred)
+    // Chat-Id / Session-Id 必须在签名**之后**追加，否则会被计入 SignedHeaders，
+    // 网关可能拒签。上游按这组标识给会话计数与做 prompt cache 亲和：只把 chat_id
+    // 放在 body 里不够，头也得带上，否则每个请求照样各算一个会话。
+    if (prepared.chatId) {
+      req.headers.set('Chat-Id', prepared.chatId)
+      req.headers.set('Session-Id', sessionIdFor(prepared.chatId))
+    }
+    if (prepared.extraHeaders !== undefined) {
+      for (const [name, value] of Object.entries(prepared.extraHeaders)) {
+        if (value !== '') req.headers.set(name, value)
+      }
+    }
+    if (encrypted !== null) {
+      // 加密模式只签基础头，风控头与加密头在签名后追加（与 CLI 一致）。
+      for (const [name, value] of Object.entries(clientHeaders)) {
+        if (value !== '') req.headers.set(name, value)
+      }
+      for (const [name, value] of Object.entries(encryptHeaders ?? {})) req.headers.set(name, value)
+      req.headers.set('Accept', 'text/event-stream')
+      if (credential.token !== '') req.headers.set('x-auth-token', credential.token)
+      req.headers.set('app-id', 'CodeAgent3.0')
+      req.headers.set('is_confidential', 'false')
+      if (benefit) req.headers.set('maas_type', 'benefit')
+    }
+    // Set after signing in both modes, matching the reference client: user-agent
+    // is telemetry, not part of the SDK-HMAC canonical request.
+    req.headers.set('user-agent', `dsh-codearts/${CODEARTS_VERSION}`)
+    return dispatch(req, payload, signal)
+  }
+
+  const failure = (err: unknown): ChatResult => {
+    const base = err instanceof Error ? err.message : String(err)
+    const cause = err instanceof Error && err.cause !== undefined
+      ? ` (${err.cause instanceof Error ? err.cause.message : String(err.cause)})`
+      : ''
     // 用户点「停止生成」会让 fetch 抛 AbortError，它也会走到这里。那不是上游故障，
     // 绝不能归类成 'server' —— 调用方会据此把账号判为故障（冷却/停用），于是「打断
     // 一次」就变成「这个账号三十秒内不可用」。调用方仍必须先看 signal.aborted。
     if (signal?.aborted === true) {
       return { ok: false, kind: 'client', status: 0, message: 'aborted by client' }
     }
-    return { ok: false, kind: 'server', status: 0, message }
+    return { ok: false, kind: 'server', status: 0, message: `${base}${cause}` }
+  }
+
+  const transportKeys = transportKeyCache
+  const cacheKey = `${credential.accessKeyId ?? ''}|${credential.securityToken}`
+  let encryptedKey: SessionKey | null = null
+  if (prepared.transportEncrypt === true && signCred !== undefined) {
+    const cached = transportKeys.get(cacheKey)
+    if (cached !== undefined && sessionKeyUsable(cached)) {
+      encryptedKey = cached
+    } else if (cached !== undefined) {
+      transportKeys.delete(cacheKey)
+    }
+    if (encryptedKey === null) {
+      try {
+        const key = await negotiateSessionKey(
+          signCred,
+          (req, body, transportSignal) => dispatch(req, body, transportSignal),
+          new URL(prepared.url).origin,
+          signal,
+        )
+        transportKeys.set(cacheKey, key)
+        encryptedKey = key
+      } catch {
+        // Key exchange is additive: signed plaintext remains valid.
+        transportKeys.delete(cacheKey)
+      }
+    }
+  }
+
+  let resp: Response
+  try {
+    resp = await send(encryptedKey)
+  } catch (err) {
+    if (signal?.aborted === true) return failure(err)
+    if (encryptedKey !== null) {
+      transportKeys.delete(cacheKey)
+      encryptedKey = null
+      try {
+        resp = await send(null)
+      } catch (retryErr) {
+        return failure(retryErr)
+      }
+    } else {
+      return failure(err)
+    }
+  }
+  if (encryptedKey !== null && !resp.ok) {
+    const text = await resp.text().catch(() => '')
+    const rejected = resp.status === 400 || resp.status === 404 || resp.status === 405 || resp.status === 415
+      || text.includes('ENCRYPT_KEY_EXPIRED')
+    if (rejected) {
+      transportKeys.delete(cacheKey)
+      encryptedKey = null
+      try {
+        resp = await send(null)
+      } catch (err) {
+        return failure(err)
+      }
+    } else {
+      resp = new Response(text, {
+        status: resp.status,
+        statusText: resp.statusText,
+        headers: resp.headers,
+      })
+    }
+  }
+  if (encryptedKey !== null && isEncryptedResponse(resp)) {
+    resp = decryptResponseStream(resp, encryptedKey)
   }
   if (!resp.ok) {
     const text = await resp.text().catch(() => '')
@@ -1181,6 +1399,29 @@ export async function chatStream(
   let doneSent = false
   // SSE 帧可能跨 TCP chunk 被切断；攒 buffer 按 \n 切行。
   let sseBuf = ''
+  // Response-side fallbacks ported from opencode-codearts: strip the CLI's raw
+  // end-of-message token, promote a reasoning-only final answer to content, and
+  // synthesize a missing finish_reason so clients do not retry an indefinite stream.
+  let contentSeen = ''
+  let reasoningSeen = ''
+  let sawToolCalls = false
+  let sawFinish = false
+  let fallbackSent = false
+  const shouldFallback = (): boolean =>
+    !fallbackSent && contentSeen.trim() === '' && reasoningSeen.trim() !== '' && !sawToolCalls
+  const fallbackFrame = (): Uint8Array => openAIData({
+    model,
+    choices: [{ index: 0, delta: { content: reasoningSeen }, finish_reason: null }],
+  })
+  const finishFrame = (reason: 'stop' | 'tool_calls'): Uint8Array => openAIData({
+    model,
+    choices: [{ index: 0, delta: {}, finish_reason: reason }],
+  })
+  const noteFallback = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
+    if (!shouldFallback()) return
+    controller.enqueue(fallbackFrame())
+    fallbackSent = true
+  }
 
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -1194,7 +1435,17 @@ export async function chatStream(
         for (;;) {
           const { done, value } = await reader.read()
           if (done) {
-            if (sentAny && !doneSent) controller.enqueue(openAIDone())
+            if (sentAny) {
+              if (!sawFinish) {
+                noteFallback(controller)
+                controller.enqueue(finishFrame(sawToolCalls ? 'tool_calls' : 'stop'))
+                sawFinish = true
+              }
+              if (!doneSent) {
+                doneSent = true
+                controller.enqueue(openAIDone())
+              }
+            }
             controller.close()
             return
           }
@@ -1209,6 +1460,12 @@ export async function chatStream(
             // 裸 data:[DONE] 是流终止帧,原样透传给下游(pi-ai 依赖它收尾)。
             if (payload === '[DONE]') {
               sentAny = true
+              if (!sawFinish) {
+                noteFallback(controller)
+                controller.enqueue(finishFrame(sawToolCalls ? 'tool_calls' : 'stop'))
+                sawFinish = true
+                emitted = true
+              }
               if (!doneSent) {
                 doneSent = true
                 controller.enqueue(openAIDone())
@@ -1250,6 +1507,30 @@ export async function chatStream(
             // 于是 DSH 底部的用量药丸永远拿不到数据。
             if (Array.isArray(ev.choices)) {
               sentAny = true
+              const choice = ev.choices[0] as Record<string, unknown> | undefined
+              const delta = choice?.delta as Record<string, unknown> | undefined
+              if (delta !== undefined && delta !== null) {
+                if (typeof delta.content === 'string') {
+                  const cleaned = stripMessageEnd(delta.content)
+                  delta.content = cleaned
+                  contentSeen += cleaned
+                }
+                if (typeof delta.reasoning_content === 'string') {
+                  const cleaned = stripMessageEnd(delta.reasoning_content)
+                  delta.reasoning_content = cleaned
+                  reasoningSeen += cleaned
+                } else if (typeof delta.reasoning === 'string') {
+                  const cleaned = stripMessageEnd(delta.reasoning)
+                  delta.reasoning = cleaned
+                  reasoningSeen += cleaned
+                }
+                if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) sawToolCalls = true
+              }
+              const finish = choice?.finish_reason
+              if (typeof finish === 'string' && finish !== '') {
+                sawFinish = true
+                if (finish === 'stop') noteFallback(controller)
+              }
               controller.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`))
               emitted = true
               continue
@@ -1257,15 +1538,23 @@ export async function chatStream(
             // ——以下为旧版协议帧(累计全文快照),保留兼容——
             // 增量 delta
             if (ev.delta?.content) {
-              sentAny = true
-              controller.enqueue(openAIData({ model, choices: [{ delta: { content: ev.delta.content }, finish_reason: null }] }))
-              emitted = true
+              const content = stripMessageEnd(String(ev.delta.content))
+              if (content !== '') {
+                contentSeen += content
+                sentAny = true
+                controller.enqueue(openAIData({ model, choices: [{ delta: { content }, finish_reason: null }] }))
+                emitted = true
+              }
+            }
+            if (typeof ev.delta?.reasoning_content === 'string') {
+              reasoningSeen += stripMessageEnd(ev.delta.reasoning_content)
             }
             // 累计全文快照：用替换语义算增量
             if (typeof ev.text === 'string' && ev.text !== '[DONE]') {
-              const cur = ev.text
+              const cur = stripMessageEnd(ev.text)
               if (cur.length > lastText.length && cur.startsWith(lastText)) {
                 const delta = cur.slice(lastText.length)
+                contentSeen += delta
                 sentAny = true
                 controller.enqueue(openAIData({ model, choices: [{ delta: { content: delta }, finish_reason: null }] }))
                 emitted = true
@@ -1356,7 +1645,7 @@ export async function signedGet(
       'Content-Type': 'application/json',
       'X-Language': 'zh-cn',
       ...(agentType === undefined ? {} : { 'Agent-Type': agentType }),
-      'X-Security-Token': credential.securityToken,
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
     },
   })
   if (credential.accessKeyId && credential.secretAccessKey) {
@@ -1439,7 +1728,7 @@ async function fetchBuiltinModels(
   const out: CodeArtsModelInfo[] = []
   for (const raw of asArray(body.builtinModels)) {
     const model = asRecord(raw)
-    if (model.enable === false) continue
+    if (model.enable === false || model.display_enabled === false) continue
     const id = firstString(model.model_id, model.model_name)
     if (id === '') continue
     const ratio = creditRatioOf(model)
@@ -1454,6 +1743,7 @@ async function fetchBuiltinModels(
       maxTokens: positive(model.max_tokens),
       supportsImages: model.supports_images === true,
       ...(ratio === undefined ? {} : { ratio }),
+      upstream: model,
     })
   }
   return out
@@ -1491,6 +1781,7 @@ async function fetchBenefitModels(
       maxTokens: positive(model.max_tokens),
       supportsImages: model.supports_images === true,
       ...(ratio === undefined ? {} : { ratio }),
+      upstream: model,
       benefit: true,
     })
   }
@@ -1568,6 +1859,7 @@ async function fetchAgentModels(
       maxTokens: positive(params.max_tokens) || positive(params.output_context_window),
       supportsImages: model.supports_images === true,
       ...(ratio === undefined ? {} : { ratio }),
+      upstream: model,
     })
   }
   return out
@@ -1672,8 +1964,8 @@ async function fetchThinkingVariants(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': randomTraceId(),
       'X-Language': 'zh-cn',
       'Agent-Type': 'PromptCenter',
@@ -1738,8 +2030,8 @@ export async function fetchQueueStatus(
     method: 'GET',
     headers: {
       'Content-Type': 'application/json',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': randomTraceId(),
       'X-Language': 'zh-cn',
     },
@@ -1784,8 +2076,8 @@ export async function clearQueueStatus(
     method: 'DELETE',
     headers: {
       'Content-Type': 'application/json',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': randomTraceId(),
       'X-Language': 'zh-cn',
     },
@@ -1934,7 +2226,8 @@ export async function claimBenefit(credential: CodeArtsResolved, abort?: AbortSi
     headers: {
       'Content-Type': 'application/json',
       'X-Language': 'zh-cn',
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
     },
     body: bodyBuf,
   })
@@ -2044,9 +2337,9 @@ async function welfareRequest(
       'Content-Type': 'application/json',
       'X-Language': 'zh-cn',
       'x-snap-traceid': hex32(),
-      'x-auth-token': credential.token,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
       'Agent-Type': 'PromptCenter',
-      'X-Security-Token': credential.securityToken,
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
     },
     ...(body === undefined ? {} : { body }),
   })

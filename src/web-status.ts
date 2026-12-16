@@ -13,7 +13,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { CodeArtsAccountStore, CodeArtsAccountSummary } from './auth.ts'
-import { MANUAL_ACCOUNT_ID, credentialFromOAuth } from './auth.ts'
+import { AKSK_ACCOUNT_ID, MANUAL_ACCOUNT_ID, credentialFromOAuth } from './auth.ts'
 import { DEFAULT_MAX_CONCURRENT, type AccountRuntime } from './account-pool.ts'
 import type { CodeArtsCatalog, CodeArtsModelInfo } from './catalog.ts'
 import type { CodeArtsCreditSnapshot, CodeArtsCreditState } from './credits.ts'
@@ -73,6 +73,8 @@ export const CODEARTS_MAX_TOKENS_PATH = '/api/codearts/max-tokens'
  */
 export const CODEARTS_CONCURRENCY_PATH = '/api/codearts/concurrency'
 export const CODEARTS_TOKEN_PATH = '/api/codearts/token'
+/** POST/DELETE /api/codearts/aksk — 设置界面输入/清除本地 AK/SK（0600 落盘）。 */
+export const CODEARTS_AKSK_PATH = '/api/codearts/aksk'
 export const CODEARTS_LOGIN_PATH = '/api/codearts/login'
 export const CODEARTS_LOGIN_STATUS_PATH = '/api/codearts/login/status'
 /** POST /api/codearts/login/callback?url=<sessionUrl> — 远程部署时粘贴回调地址（issue #26）。 */
@@ -270,52 +272,8 @@ export interface CodeArtsAccountCredits {
   creditsError?: string
 }
 
-/**
- * 对话底部那一行的显隐开关，外加侧边栏入口。
- *
- * 两个字段各管一件事：积分数字是常驻的，排队提示只在等开流时出现。分成两个开关
- * 是因为「不想常驻一个数字」和「别告诉我为什么在等」是两种完全不同的诉求。
- * `sidebar` 是第三件事：要不要在 DSH 侧边栏占一格（点开是整页版卡片）。
- */
-export interface CodeArtsDockFlags {
-  /** 剩余积分那一行。 */
-  credits: boolean
-  /** 上游排队位置提示（属于「Model 及其右侧」那一段，与 modelDetail 同进同退）。 */
-  queue: boolean
-  /** DSH 侧边栏里的 CodeArts 入口。 */
-  sidebar: boolean
-  /**
-   * 设置左侧导航里的 CodeArts 入口（点开即整页版卡片）。
-   *
-   * 缺省 **显示**：用户找插件的第一反应是「设置里从左列找」，只挂在「内置插件 →
-   * 详情页」里等于默认找不到（issue #7）。这一格与侧边栏那格不同 —— 设置导航本来就是
-   * 给各个插件分组的，多一项不会挤到主界面。
-   */
-  settingsEntry: boolean
-  /**
-   * 「Model 及其右侧」（模型名、倍率、排队）。
-   *
-   * 只控制这一段：`Provider CodeArts` 是插件的身份标识，**常驻显示**，不受任何开关
-   * 控制（用户点名要求）。关掉之后整行长这样：`积分 24,091 · Provider CodeArts`。
-   */
-  modelDetail: boolean
-  /** 后台自动领取每日签到积分。缺省关：别默认替用户改动账号余额状态。 */
-  autoClaim: boolean
-  /**
-   * 常驻凭证守护进程（在 DSH 之外续 refresh_token）。
-   *
-   * 缺省关：它会在系统里留一个后台进程，必须由用户主动打开。打开后 `/status` 的
-   * `keeper` 字段会带上 pid 与最近一轮结果；进程被 kill 掉时这里会自动翻回 false。
-   */
-  keepAliveDaemon: boolean
-  /**
-   * 「排队时一直等到轮到」（issue #10）。
-   *
-   * 缺省关：打开后上游回排队拒绝时会提前开流保活并等最长 15 分钟，界面在等待期间
-   * 就已经进入「回复中」—— 这是知情后主动选择的行为，不能默认替用户打开。
-   */
-  queueWait: boolean
-}
+import { DEFAULT_DOCK_FLAGS, type CodeArtsDockFlags } from './dock-flags.ts'
+export { DEFAULT_DOCK_FLAGS, type CodeArtsDockFlags } from './dock-flags.ts'
 
 /**
  * 守护进程在卡片上的样子。
@@ -347,22 +305,6 @@ export interface CodeArtsKeeperView {
 }
 
 /**
- * 开关的默认值：没有 settings provider（或老配置没这两个键）时保持原有行为 ——
- * 底部两行都显示；侧边栏相反，缺省不开（那一格是所有插件共用的全局座位）。
- * `modelDetail` 缺省开（保持老版本的样子），`autoClaim` 缺省关。
- */
-export const DEFAULT_DOCK_FLAGS: CodeArtsDockFlags = {
-  credits: true,
-  queue: true,
-  sidebar: false,
-  settingsEntry: true,
-  modelDetail: true,
-  autoClaim: false,
-  keepAliveDaemon: false,
-  queueWait: false,
-}
-
-/**
  * 把逐账号的领取结果汇总成一条：HTTP 层只看 ok，卡片看 results 逐号展示。
  * 有一个号失败就算整批 ok=false，但别的号领到的结果照样在 results 里。
  */
@@ -384,6 +326,15 @@ export interface CodeArtsWebStatus {
   status: 'signed-in' | 'signed-out' | 'expired'
   label?: string
   storedAt?: number
+  /** 当前启用的认证来源；OAuth 与 AK/SK 同时启用时为 `mixed`。 */
+  authMode?: 'oauth' | 'aksk' | 'mixed' | 'none'
+  /** 本地保存的 AK/SK 状态（永远不包含 SK）。 */
+  aksk?: {
+    configured: boolean
+    active: boolean
+    accessKeyIdMasked?: string
+    label?: string
+  }
   models: readonly CodeArtsWebModelBadge[]
   /** 已存账号。多个账号时会自动轮转，某个号忙就换下一个。 */
   accounts: readonly CodeArtsAccountSummary[]
@@ -587,6 +538,8 @@ export interface CodeArtsStatusRouteOptions {
   dock?: () => CodeArtsDockFlags
   /** 写入显隐开关。返回 false 表示没接 settings provider，卡片据此把勾选框置灰。 */
   setDock?: (patch: Partial<CodeArtsDockFlags>) => Promise<boolean>
+  /** SM4-GCM transport encryption switch, shared by chat and the model probe. */
+  transportEncrypt?: () => boolean
   /**
    * 守护进程的当前状态（pid、心跳、上一轮续期结果）。
    *
@@ -942,15 +895,19 @@ async function buildStatus(deps: CodeArtsStatusRouteOptions, force = false): Pro
   // 否则用户只看到每条消息一句「本轮运行失败」。
   const piAi = await probePiAiCompat()
   const compat = piAi === undefined ? {} : { piAiError: piAi }
+  const authMode = await deps.store.authMode()
+  const aksk = await deps.store.akskStatus()
+  const auth = { authMode, aksk }
 
   if (accounts.length === 0 || cred === undefined) {
-    return { status: 'signed-out', models, accounts, usage, ...dock, ...keeperView, ...compat }
+    return { status: 'signed-out', ...auth, models, accounts, usage, ...dock, ...keeperView, ...compat }
   }
   // 只要还有**任意一个**账号能用就算登录中 —— 别的号过期了不影响轮转。
   const usable = accounts.some(accountUsable)
   const identity = {
     ...cred.label === undefined ? {} : { label: cred.label },
     ...cred.storedAt === undefined ? {} : { storedAt: cred.storedAt },
+    ...auth,
     models,
     accounts,
     usage,
@@ -1121,12 +1078,13 @@ function dockHandler(deps: CodeArtsStatusRouteOptions) {
           autoClaim?: unknown
           keepAliveDaemon?: unknown
           queueWait?: unknown
+          transportEncrypt?: unknown
         }
-        const keys = ['credits', 'queue', 'sidebar', 'settingsEntry', 'modelDetail', 'autoClaim', 'keepAliveDaemon', 'queueWait'] as const
+        const keys = ['credits', 'queue', 'sidebar', 'settingsEntry', 'modelDetail', 'autoClaim', 'keepAliveDaemon', 'queueWait', 'transportEncrypt'] as const
         const touched = keys.filter(key => body[key] !== undefined)
         if (touched.length === 0 || touched.some(key => typeof body[key] !== 'boolean')) {
           json(res, 400, {
-            error: 'expected {"credits"?: boolean, "queue"?: boolean, "sidebar"?: boolean, "settingsEntry"?: boolean, "modelDetail"?: boolean, "autoClaim"?: boolean, "keepAliveDaemon"?: boolean, "queueWait"?: boolean}',
+            error: 'expected {"credits"?: boolean, "queue"?: boolean, "sidebar"?: boolean, "settingsEntry"?: boolean, "modelDetail"?: boolean, "autoClaim"?: boolean, "keepAliveDaemon"?: boolean, "queueWait"?: boolean, "transportEncrypt"?: boolean}',
           })
           return
         }
@@ -1425,6 +1383,62 @@ function concurrencyHandler(deps: CodeArtsStatusRouteOptions) {
   }
 }
 
+/**
+ * POST /api/codearts/aksk { accessKeyId, secretAccessKey, securityToken?, label? }
+ * DELETE /api/codearts/aksk — 保存/清除本地 AK/SK（0600 落盘，SK 永不回传）。
+ */
+function akskHandler(deps: CodeArtsStatusRouteOptions) {
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (req.method !== 'POST' && req.method !== 'DELETE') {
+      json(res, 405, { error: 'method not allowed' })
+      return
+    }
+    // 写入/删除凭据：与 /token 一致，Host + Origin 双校验，挡 DNS-rebinding。
+    if (!loopbackRequest(req)) {
+      json(res, 403, { error: 'request-not-trusted' })
+      return
+    }
+    try {
+      if (req.method === 'DELETE') {
+        await deps.store.clearAksk()
+        json(res, 200, await buildStatus(deps))
+        return
+      }
+      const type = req.headers['content-type']
+      if (typeof type !== 'string' || !type.trim().toLowerCase().startsWith('application/json')) {
+        json(res, 415, { error: 'content-type must be application/json' })
+        return
+      }
+      const body = JSON.parse(await readBody(req)) as {
+        accessKeyId?: unknown
+        secretAccessKey?: unknown
+        securityToken?: unknown
+        label?: unknown
+      }
+      const accessKeyId = typeof body.accessKeyId === 'string' ? body.accessKeyId.trim() : ''
+      const secretAccessKey = typeof body.secretAccessKey === 'string' ? body.secretAccessKey.trim() : ''
+      if (accessKeyId === '' || secretAccessKey === '') {
+        json(res, 400, { error: 'expected {"accessKeyId": string, "secretAccessKey": string}' })
+        return
+      }
+      const securityToken = typeof body.securityToken === 'string' && body.securityToken.trim() !== ''
+        ? body.securityToken.trim()
+        : undefined
+      const label = typeof body.label === 'string' && body.label.trim() !== ''
+        ? body.label.trim()
+        : undefined
+      await deps.store.setAksk(accessKeyId, secretAccessKey, {
+        ...(securityToken === undefined ? {} : { securityToken }),
+        ...(label === undefined ? {} : { label }),
+      })
+      deps.reviveAccount?.(AKSK_ACCOUNT_ID)
+      json(res, 200, await buildStatus(deps))
+    } catch (error: unknown) {
+      json(res, 500, { error: safeMessage(error) })
+    }
+  }
+}
+
 /** POST /api/codearts/token { token, label? } — store a pasted token. */
 function tokenPostHandler(deps: CodeArtsStatusRouteOptions) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -1653,7 +1667,9 @@ async function probeModel(
       last = '凭据不可用，请重新登录'
       continue
     }
-    const result = await chatStream(credential, prepareChatBody(raw), signal)
+    const prepared = prepareChatBody(raw)
+    if (deps.transportEncrypt?.() === true) prepared.transportEncrypt = true
+    const result = await chatStream(credential, prepared, signal)
     if (!result.ok) {
       last = upstreamErrorMessage(result.message, result.status)
       if (result.kind === 'iam_stale') {
@@ -1808,6 +1824,11 @@ export function registerCodeArtsStatusRoute(ctx: Context, deps: CodeArtsStatusRo
       path: CODEARTS_TOKEN_PATH,
       handler: tokenHandler(deps),
     })
+    const disposeAksk = ctx.webServer.register({
+      kind: 'exact',
+      path: CODEARTS_AKSK_PATH,
+      handler: akskHandler(deps),
+    })
     const disposeLoginStart = ctx.webServer.register({
       kind: 'exact',
       path: CODEARTS_LOGIN_PATH,
@@ -1876,6 +1897,7 @@ export function registerCodeArtsStatusRoute(ctx: Context, deps: CodeArtsStatusRo
       disposeMaxTokens()
       disposeConcurrency()
       disposeToken()
+      disposeAksk()
       disposeLoginStart()
       disposeLoginStatus()
       disposeLoginCallback()

@@ -13,7 +13,7 @@
  * @module dsh-codearts/client/dock-store
  */
 
-import { DEFAULT_DOCK_FLAGS, type CodeArtsDockFlags } from '../web-status.ts'
+import { DEFAULT_DOCK_FLAGS, type CodeArtsDockFlags } from '../dock-flags.ts'
 
 export interface DockSnapshot {
   dock: CodeArtsDockFlags

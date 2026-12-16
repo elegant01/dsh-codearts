@@ -2,6 +2,7 @@
 /**
  * dsh-codearts CLI: sign-in state, diagnostics and sign-out.
  *
+ *   dsh plugin --profile web exec dsh-codearts login         # OAuth sign-in (prints the URL)
  *   dsh plugin --profile web exec dsh-codearts status        # sign-in state + seed models
  *   dsh plugin --profile web exec dsh-codearts status --json # machine-readable
  *   dsh plugin --profile web exec dsh-codearts models        # discover the account's real models
@@ -33,22 +34,33 @@
  */
 
 import { existsSync, statSync } from 'node:fs'
-import { codeartsAccountsPath, CodeArtsAccountStore, type CodeArtsAccountSummary } from './auth.ts'
+import { AKSK_ACCOUNT_ID, codeartsAccountsPath, CodeArtsAccountStore, type CodeArtsAccountSummary } from './auth.ts'
 import { FALLBACK_CODEARTS_MODELS, isBenefitModel } from './catalog.ts'
 import { discoverModels } from './discovery.ts'
 import { fetchCallerIdentity } from './upstream.ts'
+import { installDirectNetworkPolicy } from './http.ts'
 import { CodeArtsUsageTracker, codeartsUsagePath } from './usage.ts'
 import { CODEARTS_VERSION } from './version.ts'
+import { runInteractiveLogin } from './web-status.ts'
 
-/** Bumped when a `--json` document changes shape (5: identity backfill). */
-const JSON_SCHEMA_VERSION = 6
+/** Bumped when a `--json` document changes shape (8: authMode `mixed` + local AK/SK). */
+const JSON_SCHEMA_VERSION = 8
 
-type Action = 'doctor' | 'identity' | 'logout' | 'models' | 'status' | 'usage'
+type Action = 'doctor' | 'identity' | 'login' | 'logout' | 'models' | 'status' | 'usage'
+
+interface AkskStatusOut {
+  configured: boolean
+  active: boolean
+  accessKeyIdMasked?: string
+  label?: string
+}
 
 interface StatusOut {
   schemaVersion: number
   version: string
   signedIn: boolean
+  authMode: 'oauth' | 'aksk' | 'mixed' | 'none'
+  aksk: AkskStatusOut
   label?: string
   storedAt?: number
   /** ISO expiry of the STS credential, when known. */
@@ -69,6 +81,8 @@ interface DoctorOut {
   authPath: string
   authFileExists: boolean
   signedIn: boolean
+  authMode: 'oauth' | 'aksk' | 'mixed' | 'none'
+  aksk: AkskStatusOut
   /** The stored credential carries AK/SK, so SDK-HMAC signing is possible. */
   signable: boolean
   accounts: readonly CodeArtsAccountSummary[]
@@ -104,12 +118,17 @@ function store(): CodeArtsAccountStore {
 }
 
 async function status(jsonOutput: boolean): Promise<number> {
-  const accounts = await store().list()
-  const cred = await store().current()
+  const accountsStore = store()
+  const accounts = await accountsStore.list()
+  const cred = await accountsStore.current()
+  const authMode = await accountsStore.authMode()
+  const aksk = await accountsStore.akskStatus()
   const out: StatusOut = {
     schemaVersion: JSON_SCHEMA_VERSION,
     version: CODEARTS_VERSION,
     signedIn: accounts.length > 0,
+    authMode,
+    aksk,
     signable: accounts.some(account => account.signable),
     accounts,
     // 目录不在 CLI 侧缓存，也不拿参数表冒充「可用模型」：schemaVersion 6 起这个字段
@@ -128,8 +147,11 @@ async function status(jsonOutput: boolean): Promise<number> {
   }
 
   if (out.signedIn) {
-    process.stdout.write(`signed in — ${accounts.length} account${accounts.length === 1 ? '' : 's'}:\n`)
+    process.stdout.write(`signed in — ${accounts.length} account${accounts.length === 1 ? '' : 's'} (mode: ${authMode}):\n`)
     for (const account of accounts) process.stdout.write(`  - ${describeAccount(account)}\n`)
+    if (aksk.configured && !aksk.active) {
+      process.stdout.write(`  note: local AK/SK is saved (${aksk.accessKeyIdMasked ?? '****'}) but currently paused\n`)
+    }
     if (!out.signable) {
       process.stdout.write('warning: no account carries AK/SK, so requests cannot be signed and chats will be rejected\n')
     }
@@ -275,7 +297,8 @@ async function usage(jsonOutput: boolean): Promise<number> {
  */
 async function identity(jsonOutput: boolean, fix: boolean): Promise<number> {
   const accounts = await store()
-  const ids = await accounts.ids()
+  // AK/SK 是本地静态凭证，没有可探测的上游身份/续期条目，跳过。
+  const ids = (await accounts.ids()).filter(id => id !== AKSK_ACCOUNT_ID)
   if (ids.length === 0) {
     if (jsonOutput) {
       process.stdout.write(JSON.stringify({
@@ -359,7 +382,10 @@ async function identity(jsonOutput: boolean, fix: boolean): Promise<number> {
 async function doctor(jsonOutput: boolean): Promise<number> {
   const accountsPath = codeartsAccountsPath()
   const exists = existsSync(accountsPath)
-  const accounts = await store().list()
+  const accountsStore = store()
+  const accounts = await accountsStore.list()
+  const authMode = await accountsStore.authMode()
+  const aksk = await accountsStore.akskStatus()
   const signable = accounts.some(account => account.signable)
 
   const hints: string[] = []
@@ -386,6 +412,8 @@ async function doctor(jsonOutput: boolean): Promise<number> {
     authPath: accountsPath,
     authFileExists: exists,
     signedIn: accounts.length > 0,
+    authMode,
+    aksk,
     signable,
     accounts,
     hints,
@@ -401,6 +429,7 @@ async function doctor(jsonOutput: boolean): Promise<number> {
   process.stdout.write(`  file exists : ${out.authFileExists ? 'yes' : 'no'}${exists ? ` (${statSync(accountsPath).size} bytes)` : ''}\n`)
   process.stdout.write(`  accounts    : ${accounts.length}\n`)
   for (const account of accounts) process.stdout.write(`    - ${describeAccount(account)}\n`)
+  process.stdout.write(`  auth mode   : ${authMode}${aksk.configured ? ` (local AK/SK ${aksk.accessKeyIdMasked ?? '****'}${aksk.active ? '' : ', paused'})` : ''}\n`)
   process.stdout.write(`  signable    : ${out.signable ? 'yes (AK/SK present)' : 'no (no AK/SK)'}\n`)
   if (hints.length === 0) {
     process.stdout.write('no issues found\n')
@@ -423,7 +452,47 @@ async function logout(jsonOutput: boolean): Promise<number> {
   return 0
 }
 
+/**
+ * 命令行 OAuth 登录：打印授权地址，等本机回调后把凭证写入插件账号文档。
+ *
+ * 卡片登录仍是主路径；这个子命令给没有图形界面的场景用。远程环境无法访问本机
+ * 回调端口时不支持粘贴回调（卡片里才有那条路径），因此只等待本机回调。
+ */
+async function login(jsonOutput: boolean): Promise<number> {
+  const accountsStore = store()
+  const controller = new AbortController()
+  const onInterrupt = (): void => controller.abort()
+  process.once('SIGINT', onInterrupt)
+  try {
+    process.stderr.write('在浏览器打开下面的地址完成 CodeArts 登录（5 分钟内有效）：\n')
+    const settlement = await runInteractiveLogin({
+      store: accountsStore,
+      signal: controller.signal,
+      notify: notice => {
+        if (notice.url !== undefined) process.stdout.write(`${notice.url}\n`)
+        else process.stderr.write(`${notice.message}\n`)
+      },
+      prompt: async () => {
+        throw new Error('CLI login only waits for the local callback')
+      },
+    })
+    if (jsonOutput) {
+      process.stdout.write(JSON.stringify({ ok: true, ...settlement }, null, 2) + '\n')
+    } else {
+      process.stdout.write(`已登录 CodeArts 账号 ${settlement.id}\n`)
+      if (settlement.conflict) process.stderr.write('注意：本次授权属于另一个账号，已按新增账号保存。\n')
+    }
+    return 0
+  } catch (error) {
+    process.stderr.write(`登录失败：${error instanceof Error ? error.message : String(error)}\n`)
+    return 1
+  } finally {
+    process.removeListener('SIGINT', onInterrupt)
+  }
+}
+
 async function main(): Promise<void> {
+  installDirectNetworkPolicy()
   const args = process.argv.slice(2)
   const jsonOutput = args.includes('--json')
   const fix = args.includes('--fix')
@@ -431,9 +500,9 @@ async function main(): Promise<void> {
   const unknown = args.filter(arg => arg.startsWith('--') && arg !== '--json' && arg !== '--fix')
 
   const raw = positional[0] ?? 'status'
-  const actions: readonly Action[] = ['doctor', 'identity', 'logout', 'models', 'status', 'usage']
+  const actions: readonly Action[] = ['doctor', 'identity', 'login', 'logout', 'models', 'status', 'usage']
   if (!actions.includes(raw as Action)) {
-    process.stderr.write(`dsh-codearts: expected doctor, identity, logout, models, status, or usage; got ${JSON.stringify(raw)}\n`)
+    process.stderr.write(`dsh-codearts: expected doctor, identity, login, logout, models, status, or usage; got ${JSON.stringify(raw)}\n`)
     process.exit(2)
   }
   if (unknown.length > 0) {
@@ -446,7 +515,9 @@ async function main(): Promise<void> {
     ? await doctor(jsonOutput)
     : action === 'identity'
       ? await identity(jsonOutput, fix)
-      : action === 'logout'
+      : action === 'login'
+        ? await login(jsonOutput)
+        : action === 'logout'
         ? await logout(jsonOutput)
         : action === 'models'
           ? await models(jsonOutput)

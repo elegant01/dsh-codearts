@@ -10,6 +10,25 @@ Brings Huawei Cloud CodeArts into DeepSeek Harness (DSH), so the models CodeArts
 - **Account sign-in**: click “Sign in with Huawei Cloud” once in the settings card; the
   browser finishes authorization and the credential is stored automatically — no keys to
   copy by hand.
+- **AK/SK sign-in (UI input)**: enter a Huawei Cloud AK/SK (optional temporary Security
+  Token and label) in the card; it is stored locally with 0600 permissions. It **coexists
+  with OAuth accounts**, each with its own enable switch. Turning OAuth off lets AK/SK join
+  rotation immediately; with both on, both are used. Environment variables and shell
+  profiles are not read.
+- **Anthropic Messages compatibility**: the internal loopback shim also serves
+  `POST /anthropic/v1/messages` (streaming and non-streaming) and the pi-ai adapter defaults
+  to `anthropic-messages` (config `apiProtocol` falls back to `openai-completions`).
+  Thinking/tool_choice handling, vision fallback (`visionModel`) and unknown-model mapping
+  (`anthropicModel`) follow the measured behaviour of `opencode-codearts`.
+- **SM4-GCM transport encryption (optional, off by default)**: a switch on the card’s
+  Display tab covers both the OpenAI and Anthropic protocols. When enabled, chat requests
+  first negotiate a P-256 session key (`/api/v1/security/key-exchange`), then encrypt the
+  request body and decrypt the response stream with SM4-GCM. Negotiation or encryption
+  failures fall back to signed plaintext, so the feature is purely additive.
+- **Aligned with opencode-codearts v1.2.5 / CLI 26.12.5**: the risk-control headers now
+  use the CLI 26.12.5 version; upstream `ModelArts.81101/81114` model rate limits are
+  normalized to a retryable 429 `codearts_upstream_rate_limit` with `Retry-After`; raw
+  model metadata such as `model_mode` is preserved.
 - **Automatic renewal**: the credential is renewed before it expires. If renewal fails the
   card tells you to sign in again instead of silently using a dead credential.
 - **Multiple accounts with rotation**: store more than one account (sign in again from the
@@ -36,10 +55,28 @@ Brings Huawei Cloud CodeArts into DeepSeek Harness (DSH), so the models CodeArts
   the DSH icon column, opening the full-page version of the settings card in the middle
   column (config `showSidebarPanel`; off by default, since that column is shared by the
   whole host).
-- **Fallback path**: you can also paste a bare security token in the card, for scripts or
-  troubleshooting.
+- **Fallback path**: when no OAuth account exists, the card’s AK/SK form (saved locally)
+  serves as the fallback sign-in method.
 - **CLI**: `status` / `models` / `usage` / `identity` / `doctor` / `logout` for checking
   sign-in state, discovering models and reading usage without a GUI.
+
+## Measured model parameters (from the reference project)
+
+Aligned with `opencode-codearts v1.2.5` (measured 2026-12-13; catalogue `context` / `output` are product values, not upstream hard limits):
+
+| Request id | Real input limit | Output | Note |
+| --- | ---: | ---: | --- |
+| `GLM-5.2` | 307,200 | 131,072* | upstream id `glm-5.2` |
+| `openpangu-2.1-pro` | 512,000 | 70,000 measured | catalogue 65,535 is proxy-side |
+| `glm-5.3` | 1,044,480 | 131,072* | |
+| `glm-5.3-flash` | ~1,048,576 | 131,072* | image input |
+| `glm-5.2-sft-harmony` | 196,608 | 131,072* | upstream id `glm-5.2-harmony` |
+| `deepseek-v4.1-flash-1017` | 1,048,576 | 131,072* | image input |
+| `kimi-k3` | 1,048,576 | 131,072* | image input |
+| `kimi-k3.1-pro` | 1,048,576 | 131,072* | image input |
+| `speed` | 1,048,576 | 131,072* | measured routing to `deepseek-v4.1-flash-1017` |
+
+\* The upstream accepts `max_tokens=131072`; this plugin still caps to the catalogue output limit (65,536 / 65,535) to avoid `InferHub.001001005.400`.
 
 ## Install
 
@@ -60,14 +97,19 @@ browser by `dsh-client-hmr`.
 
 ## Usage
 
-1. Open DSH settings → CodeArts card → “Sign in with Huawei Cloud”.
+1. Open DSH settings → CodeArts card → “Sign in with Huawei Cloud”; where OAuth is not
+   available, expand “Use AK/SK sign-in (saved locally)” and enter an AK/SK.
 2. The browser opens the authorization page → sign in → it redirects back to a local
-   callback and the credential is written to `$DSH_HOME/.codearts-auth.json`.
-3. Start a new conversation, pick the `codearts` provider, then pick a model.
+   callback and the credential is stored. AK/SK is written to the same 0600 credential
+   document (`.codearts-accounts.json`); the UI only ever shows a masked AK.
+3. Start a new conversation, pick the `codearts` provider, then pick a model (the default
+   wire protocol is `anthropic-messages`; set `apiProtocol` to `openai-completions` to fall
+   back).
 
 ## CLI
 
 ```sh
+dsh plugin --profile <profile> exec dsh-codearts login             # OAuth sign-in from the CLI (prints the URL)
 dsh plugin --profile <profile> exec dsh-codearts status [--json]   # sign-in state + seed model list
 dsh plugin --profile <profile> exec dsh-codearts models [--json]   # discover the account's real models
 dsh plugin --profile <profile> exec dsh-codearts usage [--json]    # local usage ledger (not account quota)

@@ -3,6 +3,63 @@
 本文件记录本插件的重要改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **Anthropic Messages 协议兼容（只服务 DSH）**：内部 loopback shim 新增 `POST /anthropic/v1/messages`
+  （流式 SSE 与非流式 JSON），接受 `x-api-key`（仍为本进程 shared secret + 回环 Host/Origin 校验）；
+  pi-ai adapter 默认改用 `api: anthropic-messages`（配置 `apiProtocol` 可回退 `openai-completions`）。
+  协议细节对齐 `opencode-codearts` 实测决策：system/messages/tool_use/tool_result/图片/thinking
+  转换、`tool_choice` 窄化、`reasoning_effort` 归一化、视觉回落（`visionModel`）、未知模型映射
+  （`anthropicModel`）、Anthropic SSE 事件序列与错误归一化；并针对 DSH pi-ai 补上
+  `output_config.effort`（保留 high/max）、`message_delta` 回填 input/cache usage、ping 心跳保活。
+- **AK/SK 登录（设置界面输入 + 本地落盘）**：CodeArts 卡片新增 AK/SK 表单（AK、SK、可选
+  Security Token 与备注），复用 `.codearts-accounts.json`（0600）；**与 OAuth 账号共存**，
+  各有独立启用开关，OAuth 关闭后 AK/SK 自动参与轮转。不读取环境变量或 shell profile；SK 永不回传界面或日志；
+  AK/SK 模式下聊天/模型发现/用量走无 STS token 的 AK/SK 签名（自动省略 `x-auth-token` /
+  `X-Security-Token`），每日签到自动跳过并提示。
+- 新增配置项：`apiProtocol`（默认 `anthropic-messages`）、`anthropicModel`、`visionModel`
+  （后两者默认 `glm-5.3-flash`）。
+- **SM4-GCM 传输加密（参考 CodeArts CLI 26.12.5）**：卡片「显示」页新增「传输加密（SM4-GCM）」
+  开关（配置 `transportEncrypt`，**默认关闭**，OpenAI 与 Anthropic 两条协议共用）。打开后
+  聊天请求先做 P-256 ECDH 密钥交换，SM4-GCM 加密请求体（AAD `METHOD|pathname|timestamp`）、
+  逐帧解密加密 SSE（AAD `keyId|frameIndex`），会话密钥缓存并在到期前 5 分钟刷新；协商、
+  加密或上游拒收（400/404/405/415/`ENCRYPT_KEY_EXPIRED`）时自动回退签名明文。
+- **响应兜底**：清理上游 `"<|message_end|>"` 控制符；模型把最终答案只放进
+  `reasoning_content` 时回填为正文；上游缺 `finish_reason` 时补 `stop`/`tool_calls`，
+  避免客户端一直转圈或重试。
+- **CLI 26.12.5 风控/追踪头**：聊天请求补齐 `x-ot-trace-id`、`x-ot-span-id`、
+  `x-snap-traceid`、session/affinity、plugin/ide 版本、`client-ip`、`user-msg-id`、
+  `created-time`、`model-id/name` 等官方客户端头，并设置独立 `user-agent`；明文模式
+  风险头计入签名，加密模式在签名后追加，`user-agent` 两模式均在签名后设置。
+- **命令行 OAuth 登录**：新增 `dsh-codearts login`，打印授权地址并等待本机回调，
+  成功后把凭证写入账号文档；无图形界面时也能登录（远程粘贴回调仍走卡片链路）。
+- **直连网络策略**：检测到代理环境变量时设置 `NO_PROXY=*`，避免本地代理重置 TLS 握手；
+  两条协议的连接失败都给出 DNS/拒绝/超时/TLS/中断的可读提示。OpenAI 429 响应补
+  `Retry-After: 1`，上下文超限错误带上目录窗口值。
+- **模型目录保留上游原始字段与本地快照**：内置/福利/agent-center 三路发现的完整记录挂在
+  `upstream` 上（`model_desc`、`model_category`、`credit`、`time_slots`、`intervals` 等），
+  经合并与参数回填不丢失；内置来源同时过滤 `display_enabled === false`。每轮成功发现后把
+  目录原子写入 `$DSH_HOME/.codearts-models.json`（0600），有已存账号时启动先用上次快照
+  垫底，首轮发现成功即覆盖。
+
+### 修复
+
+- **对齐参考项目 opencode-codearts v1.2.5（CLI 26.12.5）**：风控追踪头版本升级到
+  `x-ot-client-version` / `plugin-version: 26.12.5`；新增 `ModelArts.81101/81114` 模型级
+  TPM/RPM 限流识别，最终错误归一化为可重试的 429 `codearts_upstream_rate_limit`（带
+  `Retry-After`）；模型原始记录中的 `model_mode` 等字段继续原样保留。
+- **多账号：AK/SK 与 OAuth 不再互斥**：AK/SK 虚拟账号始终出现在账号列表并拥有启用/置顶/删除开关，
+  与 OAuth 账号一起参与轮转；暂停全部 OAuth 账号后 AK/SK 立即接替，不再出现「关闭 OAuth 后仍无账号可用」。
+  认证模式新增 `mixed`（两者同时启用），签到与 OAuth 保活只针对启用中的 OAuth 账号。
+
+### 测试
+
+- 新增 `anthropic-transform`、`vision-routing`、`normalize`、`anthropic-shim`、
+  `pi-ai-anthropic-contract`、`aksk`、`transport-security`、`http` 测试；补响应兜底、
+  风控头、原始模型字段与 SM4 开关的覆盖；全量测试通过。
+
 ## [1.4.22] - 2026-12-15
 
 ### 新增
