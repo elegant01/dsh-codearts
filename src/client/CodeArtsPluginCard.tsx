@@ -2373,7 +2373,7 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                             error={credit.creditsError}
                             t={t}
                             onClaim={() => void claim(account.id)}
-                            claimEnabled={!isAkskAccount && !account.paused
+                            claimEnabled={account.source === 'oauth' && !account.paused
                               && (status?.authMode === 'oauth' || status?.authMode === 'mixed')}
                             claiming={claimingId === account.id || claimingId === CLAIM_ALL}
                             claimResult={claimResults[account.id] ?? null}
