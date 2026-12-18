@@ -42,6 +42,15 @@ import {
 } from './catalog.ts'
 import { refreshCatalog } from './discovery.ts'
 import { CodeArtsUsageTracker, codeartsUsagePath } from './usage.ts'
+import {
+  codeartsAutoClaimPath,
+  localDayKey,
+  readAutoClaimLedger,
+  recordAutoClaim,
+  writeAutoClaimLedger,
+  type CodeArtsAutoClaimLedger,
+  type CodeArtsAutoClaimRecord,
+} from './autoclaim.ts'
 import { CodeArtsQueueGate } from './queue.ts'
 import { CodeArtsCreditCache } from './credits.ts'
 import { createCodeArtsAdapter, CODEARTS_PROVIDER } from './adapter.ts'
@@ -548,12 +557,40 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
   const MANUAL_REFRESH_MS = 60_000
 
   /**
-   * 最近一次**自动**领取的结果，给卡片留痕用。
+   * 最近一次**自动**领取的结果，给卡片留痕用，同时落盘到 `$DSH_HOME/.codearts-autoclaim.json`
+   *（issue #32）。
    *
    * 为什么要留痕：自动领取是在用户看不见的时候动他的账号余额。只做不说，用户只
-   * 会看到积分莫名其妙变多（或者没变），无从判断这个功能到底有没有在工作。
+   * 会看到积分莫名其妙变多（或者没变），无从判断这个功能到底有没有在工作。落盘
+   * 后跨进程重启也知道「今天试过没有」，常驻宿主跨天才能正确补领。
    */
-  let lastAutoClaim: { at: number; claimed: boolean; state: string; amount: number; message: string } | undefined
+  let lastAutoClaim: CodeArtsAutoClaimRecord | undefined
+  let autoClaimLedger: CodeArtsAutoClaimLedger | undefined
+  const autoClaimPath = codeartsAutoClaimPath()
+  let autoClaimWriteChain: Promise<void> = Promise.resolve()
+
+  const readAutoClaimLedgerOnce = async (): Promise<void> => {
+    const ledger = await readAutoClaimLedger(autoClaimPath).catch(() => undefined)
+    if (ledger === undefined) return
+    if (autoClaimLedger === undefined || (ledger.at ?? 0) > (autoClaimLedger.at ?? 0)) autoClaimLedger = ledger
+    // 启动后已经跑过一轮就用内存里的（更新的那条），别被旧账本盖回去。
+    if (ledger.last !== undefined && (lastAutoClaim === undefined || ledger.last.at > lastAutoClaim.at)) {
+      lastAutoClaim = ledger.last
+    }
+  }
+  const autoClaimLedgerReady = readAutoClaimLedgerOnce()
+
+  const rememberAutoClaim = (record: CodeArtsAutoClaimRecord): void => {
+    lastAutoClaim = record
+    autoClaimLedger = recordAutoClaim(autoClaimLedger, record)
+    const snapshot = autoClaimLedger
+    // 写盘串行化：自动轮与手动入口可能同时落库，先后顺序要按记账顺序来。
+    autoClaimWriteChain = autoClaimWriteChain
+      .then(() => writeAutoClaimLedger(autoClaimPath, snapshot))
+      .catch((error: unknown) => {
+        ctx.logger.debug('dsh-codearts: failed to write auto-claim ledger', error)
+      })
+  }
 
   /**
    * 守护进程：当前活着吗。
@@ -806,16 +843,19 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     },
     claim: claimAll,
     autoClaim: async () => {
+      const day = localDayKey()
       const outcome = await claimAll()
-      lastAutoClaim = {
+      rememberAutoClaim({
+        day,
         at: Date.now(),
         claimed: outcome.claimed,
         state: outcome.state,
         amount: outcome.amount,
         message: outcome.message,
-      }
+      })
       return outcome
     },
+    lastAutoClaim: () => lastAutoClaim,
     refreshModels: async () => {
       const outcome = await refreshCatalog(store, catalog, AbortSignal.timeout(MANUAL_REFRESH_MS), current().contextWindowOverrides)
       // 卡片上的手动刷新同样要通知宿主（issue #28）：模型选择器不会自己重拉。
@@ -1041,7 +1081,10 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
   const AUTO_CLAIM_FIRST_DELAY_MS = 30 * 1000
   const AUTO_CLAIM_RETRY_MS = 30 * 60 * 1000
   const AUTO_CLAIM_MAX_TRIES = 3
+  /** 跨天检查间隔：只做本地日期字符串比较 + 读内存，不发任何请求。 */
+  const AUTO_CLAIM_DAY_CHECK_MS = 60 * 1000
   let autoClaimTimer: ReturnType<typeof setTimeout> | undefined
+  let autoClaimDayTimer: ReturnType<typeof setInterval> | undefined
   let autoClaimTries = 0
   /** 自我重排的自动领取循环；开关关掉时直接不排下一轮，下次打开才重新开始。 */
   const autoClaimLoop = async (): Promise<void> => {
@@ -1052,16 +1095,20 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       return
     }
     autoClaimTries += 1
+    // 跨零点要用这一轮**开始时刻**的日期记账：23:59 发起、00:00 结束的一轮
+    // 若按结束时刻记，会把新的一天标成已试过，第二天反而整天空转。
+    const attemptDay = localDayKey()
     let retry = false
     try {
       const outcome = await claimAll()
-      lastAutoClaim = {
+      rememberAutoClaim({
+        day: attemptDay,
         at: Date.now(),
         claimed: outcome.claimed,
         state: outcome.state,
         amount: outcome.amount,
         message: outcome.message,
-      }
+      })
       if (outcome.claimed) {
         ctx.logger.debug(`dsh-codearts: auto-claimed daily credits (${outcome.amount})`)
       } else if (outcome.state === 'failed') {
@@ -1096,11 +1143,24 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     autoClaimTimer.unref?.()
   }
 
+  /**
+   * 常驻宿主的跨天触发器（issue #32）：宿主不重启时，跨过本地零点也要再领一轮。
+   * 只在「没有在等的轮次」且「今天的账还没记」时重新武装，其余时间什么都不做。
+   */
+  const watchAutoClaimDay = (): void => {
+    if (stopped) return
+    if (!dock().autoClaim) return
+    if (autoClaimTimer !== undefined) return
+    if (lastAutoClaim?.day === localDayKey()) return
+    armAutoClaim()
+  }
+
   // 上面两个循环都是自我重排的，必须在这里统一收口：插件停用时残留的定时器
   // 会在 nextTick 里继续访问已卸载的 store。
   ctx.effect(() => () => {
     if (keepAliveTimer !== undefined) clearTimeout(keepAliveTimer)
     if (autoClaimTimer !== undefined) clearTimeout(autoClaimTimer)
+    if (autoClaimDayTimer !== undefined) clearInterval(autoClaimDayTimer)
     if (keeperTimer !== undefined) clearTimeout(keeperTimer)
   })
 
@@ -1157,7 +1217,14 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       // 凭证保活与自动领取跟模型发现一起起步：它们的首轮都带延迟（保活立即跑一次，
       // 领取等 30 秒），不会和启动瞬间的目录请求抢上游。
       void keepAliveLoop()
+      // 先把账本读回来再武装：重启前今天已经领过/试过的，跨天检查要靠它判断。
+      await autoClaimLedgerReady
+      if (stopped) return
       armAutoClaim()
+      if (autoClaimDayTimer === undefined) {
+        autoClaimDayTimer = setInterval(watchAutoClaimDay, AUTO_CLAIM_DAY_CHECK_MS)
+        autoClaimDayTimer.unref?.()
+      }
       // 守护进程跟着启动：开关开着才起，关着什么都不做。
       armKeepAliveDaemon()
       startup.stage = 'register'

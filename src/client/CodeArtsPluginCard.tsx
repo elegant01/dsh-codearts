@@ -2699,6 +2699,14 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                     />
                   </div>
                 </div>
+                {status?.lastAutoClaim !== undefined && (
+                  <p className={styles.hint}>
+                    {t('displayAutoClaimLast', {
+                      time: formatStored(status.lastAutoClaim.at),
+                      result: claimText(status.lastAutoClaim, t),
+                    })}
+                  </p>
+                )}
               </div>
 
               {/*

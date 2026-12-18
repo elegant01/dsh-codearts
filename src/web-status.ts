@@ -49,6 +49,8 @@ import { fetchCallerIdentity, type CallerIdentity, type CodeArtsWelfareState } f
 import { startLogin, type LoginSession, type OAuthToken } from './oauth.ts'
 // 领取结果里的 state 也是卡片要认的契约，同上不外露 upstream 模块。
 export type { CodeArtsWelfareState } from './upstream.ts'
+import type { CodeArtsAutoClaimRecord } from './autoclaim.ts'
+export type { CodeArtsAutoClaimRecord } from './autoclaim.ts'
 
 /** 登录后问身份的超时：它是「顺手做对」，不能拖住登录落库。 */
 const IDENTITY_TIMEOUT_MS = 8_000
@@ -409,6 +411,13 @@ export interface CodeArtsWebStatus {
   /** 常驻凭证守护进程的状态（只在打开了 `dock.keepAliveDaemon` 时有意义）。 */
   keeper?: CodeArtsKeeperView
   /**
+   * 最近一次自动领取签到积分的结果（issue #32）。
+   *
+   * 自动领取在用户看不见的时候动账号余额，卡片要能说清「上次是几点领的、领到
+   * 没有、领了多少」，否则这个开关等于黑箱。
+   */
+  lastAutoClaim?: CodeArtsAutoClaimRecord
+  /**
    * 运行时解析到的 `@earendil-works/pi-ai` 不满足要求时的说明。
    * 有值 = 模型全跑不动（每条消息在出网前就失败），且这是版本装配问题，不是账号或网络。
    */
@@ -539,6 +548,8 @@ export interface CodeArtsStatusRouteOptions {
    * 说清「上次是什么时候领的、领到没有、领了多少」，否则这个开关等于黑箱。
    */
   autoClaim?: () => Promise<CodeArtsClaimResult>
+  /** 最近一次自动领取的结果（卡片留痕；省略则 /status 不带该字段）。 */
+  lastAutoClaim?: () => CodeArtsAutoClaimRecord | undefined
   /**
    * 立刻重拉一次模型目录（不等每小时那一次）。
    *
@@ -938,13 +949,15 @@ async function buildStatus(deps: CodeArtsStatusRouteOptions, force = false): Pro
   // 的快照会让界面一直显示一个已经不存在的 pid。这里 await，是因为实现方在这条路径上
   // 会顺手把「开关开着但进程已死」的开关关掉（对账是异步的）。
   const keeperView = deps.keeper === undefined ? {} : { keeper: await deps.keeper() }
+  const lastAutoClaim = deps.lastAutoClaim?.()
+  const autoClaimView = lastAutoClaim === undefined ? {} : { lastAutoClaim }
   // pi-ai 版本不兼容时模型全不可用，但状态接口本身还能用 —— 原因必须在这里给出去，
   // 否则用户只看到每条消息一句「本轮运行失败」。
   const piAi = await probePiAiCompat()
   const compat = piAi === undefined ? {} : { piAiError: piAi }
 
   if (accounts.length === 0 || cred === undefined) {
-    return { status: 'signed-out', models, accounts, usage, ...dock, ...keeperView, ...compat }
+    return { status: 'signed-out', models, accounts, usage, ...dock, ...keeperView, ...autoClaimView, ...compat }
   }
   // 只要还有**任意一个**账号能用就算登录中 —— 别的号过期了不影响轮转。
   const usable = accounts.some(accountUsable)
@@ -956,6 +969,7 @@ async function buildStatus(deps: CodeArtsStatusRouteOptions, force = false): Pro
     usage,
     ...dock,
     ...keeperView,
+    ...autoClaimView,
   }
   // 没有可用账号时不问积分：凭证都过期了，问了也是白跑一趟（还得等超时）。
   if (!usable) return { status: 'expired', ...identity, ...compat }
