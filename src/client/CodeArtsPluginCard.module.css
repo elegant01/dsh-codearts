@@ -9,30 +9,28 @@
  */
 
 .card {
+  container: codearts / inline-size;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   border: 0.5px solid var(--dsw-alias-settings-card-stroke);
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-settings-card-fill);
-  /*
-   * 以前这里写死 max-width: 720px —— 设置页的列差不多就这么宽，看不出问题；但宿主的
-   * 插件详情页给的是整列宽度，720 一卡，右边就空出一大片，看着像「卡片缩水了」。
-   * 宽度交给父容器决定，卡片自己只负责描边和底色。
-   */
-  width: 100%;
-  max-width: none;
-  box-sizing: border-box;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
 .header {
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  padding: 14px 16px;
+  padding: 16px;
 }
 
 .headText {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   flex: 1;
   min-width: 0;
 }
@@ -64,24 +62,24 @@
   align-items: center;
   gap: 8px;
   flex: none;
+  padding-top: 1px;
 }
 
-/* 胶囊链接：GitHub 猫标 + 文案 + 星形，悬停时星星变金色。 */
+/* GitHub 链接沿用宿主的小尺寸描边按钮。 */
 .repoLink {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 28px;
-  padding: 0 10px;
+  padding: 0 8px;
   border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: 999px;
+  border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 16px;
   text-decoration: none;
   white-space: nowrap;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .repoLink:hover {
@@ -113,17 +111,17 @@
 .desc {
   color: var(--dsw-alias-label-tertiary);
   font-size: 13px;
-  line-height: 20px;
+  line-height: 19px;
+  max-width: 620px;
 }
 
 .statusLine {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 22px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .meta {
@@ -136,11 +134,42 @@
 .body {
   border-top: 0.5px solid var(--dsw-alias-border-l2);
   margin: 0 16px;
-  padding: 4px 0 16px;
+  padding: 12px 0 16px;
 }
 
-.tabs {
-  margin-top: 12px;
+/*
+ * 页签改成下划线式：打掉宿主 SegmentedTabs 的胶囊底与滑动指示块，
+ * 只留底边线 + 活动下划线（.tabs 写两遍提权，压过宿主同级的 grid/padding）。
+ */
+.tabs.tabs {
+  display: flex;
+  gap: 4px;
+  margin: 0 0 14px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.tabs > [class*='indicator'] {
+  display: none;
+}
+
+.tabs [role='tab'] {
+  height: auto;
+  padding: 6px 10px 8px;
+  border-radius: 0;
+}
+
+.tabs [role='tab'][aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--dsw-alias-state-business-primary);
 }
 
 /* 面板只留一点上间距：内层 section 自己带 16px 的 margin-top。 */
@@ -148,64 +177,92 @@
   padding-top: 2px;
 }
 
-/* 账号页顶部两条入口：粘贴 token / 登录添加。 */
-.accountToolbar {
+/* 账号列表头：标题在左，两条入口收成小按钮在右。 */
+.listHead {
   display: flex;
-  gap: 8px;
-  margin-top: 12px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 4px;
 }
 
-.accountToolbar > * {
-  flex: 1;
+.listHeadEnd {
+  justify-content: flex-end;
+}
+
+.listTitle {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.listOps {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
 }
 
 .manualForm {
-  border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-md);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
   margin-top: 12px;
   padding: 12px;
+  background: var(--dsw-alias-bg-module-platform);
 }
 
-/* 账号 + 积分共用一张卡：上半截是谁登录着，下半截是这个号的额度。 */
-/* 多账号时每个号是一张独立的卡：容器只负责拉开间距，边界靠卡片自身的边框。 */
-.accountCard {
+/* 账号卡片列表：每号一张独立卡片，卡片之间留出间距不粘连。 */
+.accList {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  margin-top: 12px;
+  margin-top: 10px;
 }
 
-/* 账号卡按宽度自动分栏：够宽一行两个，窄了回落一行一个。 */
-.accountGrid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 10px;
-  align-items: start;
-}
-
-.accountGrid > * {
-  min-width: 0;
-}
-
-.accountEntry {
+.accItem {
   border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-2);
 }
 
-.accountRow {
-  display: flex;
+.accLine {
+  display: grid;
+  grid-template-columns: 12px 30px minmax(0, 1.4fr) minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
-  padding: 12px;
+  padding: 9px 12px;
+  border-radius: var(--dsw-radius-md);
+  cursor: pointer;
 }
 
-/* 批量领取是账号列表之外的动作：用一条分隔线把它和最后一张卡分开。 */
+/* 展开指示箭头：头像左侧，随展开/收起旋转。 */
+.caret {
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid var(--dsw-alias-label-tertiary);
+  border-bottom: 1.5px solid var(--dsw-alias-label-tertiary);
+  transform: rotate(-45deg);
+  transition: transform 120ms ease;
+  justify-self: center;
+}
+
+.accItem.open .caret {
+  transform: rotate(45deg);
+}
+
+.accItem.open .accLine {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.accLine:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+/* 批量领取是账号卡片列表之外的动作。 */
 .claimAllRow {
   display: flex;
   justify-content: flex-end;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
-  padding: 10px 12px 0;
+  padding: 10px 0 0;
 }
 
 .avatar {
@@ -213,17 +270,37 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  background: var(--dsw-alias-bg-layer-3);
-  color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-  font-weight: 600;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  font-weight: 500;
 }
 
-.accountInfo {
-  flex: 1;
+/* 每个账号头像按顺序取不同色相，方便一眼区分多个号。 */
+.avatar[data-tone='1'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 16%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.avatar[data-tone='2'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 16%, transparent);
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.avatar[data-tone='3'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 16%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.avatar[data-tone='0'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.accWho {
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -239,7 +316,7 @@
 
 .accountName {
   color: var(--dsw-alias-label-primary);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   line-height: 20px;
   overflow: hidden;
@@ -247,19 +324,102 @@
   white-space: nowrap;
 }
 
-.accountRowActions {
-  flex: none;
+.accCred {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.accCredLine {
+  display: flex;
+  align-items: baseline;
   gap: 6px;
 }
+
+.accCredValue {
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.accCredMeta {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+}
+
+.miniBar {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--dsw-alias-bg-module-platform);
+  overflow: hidden;
+  max-width: 160px;
+}
+
+.miniFill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--dsw-alias-state-business-primary);
+  transition: width 0.2s ease;
+}
+
+/* 展开/收起用 grid 行高过渡（0fr ↔ 1fr），不用 max-height 硬猜内容高度。 */
+.accDetail {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 200ms ease;
+}
+
+.accItem.open .accDetail {
+  grid-template-rows: 1fr;
+}
+
+.accDetailInner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.accDetailPad {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px 12px 12px 48px;
+}
+
+.kv {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.expiringNumber {
+  color: var(--dsw-alias-state-warn-primary);
+  font-weight: 500;
+}
+
+.detailFoot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 
 /* 「启用」开关：和按钮同排，关闭即暂停（不参与轮转）。文字已去掉，只留图形。 */
 .accountToggle {
   display: inline-flex;
   align-items: center;
+}
+
+/* 宿主 Switch 的开启色走 brand-primary（正文灰），这里接到跟随主题的 business 主色。 */
+.accountSwitch.accountSwitch[aria-checked='true'] {
+  background: var(--dsw-alias-state-business-primary);
 }
 
 .accountHint {
@@ -293,15 +453,18 @@
 
 .accountMenuItem {
   appearance: none;
+  display: block;
   border: 0;
   background: transparent;
   text-align: left;
+  text-decoration: none;
   padding: 7px 10px;
   border-radius: var(--dsw-radius-sm);
   font: inherit;
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-primary);
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -309,142 +472,19 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-/* 清除全部凭据：破坏性动作单独一行，说明放左边、按钮在右边。 */
+/* 清除全部凭据：破坏性动作单独一行，按钮靠右。 */
 .accountClear {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 12px;
   flex-wrap: wrap;
   margin-top: 12px;
 }
 
-.accountClearHint {
-  flex: 1;
-  min-width: 200px;
-  margin: 0;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.creditBlock {
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
-  padding: 12px;
-}
-
-.balanceRow {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.balance {
-  color: var(--dsw-alias-label-primary);
-  font-size: 28px;
-  font-weight: 600;
-  line-height: 34px;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-}
-
-.balanceUnit {
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-}
-
-.balanceMeta {
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 12px;
-  margin-left: 2px;
-}
-
-.updated {
-  margin-left: auto;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-
-.creditRows {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-top: 8px;
-}
-
-.creditRow {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  line-height: 18px;
-  font-variant-numeric: tabular-nums;
-}
-
-.usageBar {
-  display: block;
-  height: 4px;
-  border-radius: 2px;
-  /* 卡片底色就是 layer-2，空轨道用 layer-3 几乎看不见；border-l2 才能保证 0% 也有形。 */
-  background: var(--dsw-alias-border-l2);
-  margin-top: 4px;
-  overflow: hidden;
-}
-
-.usageFill {
-  display: block;
-  height: 100%;
-  border-radius: 2px;
-  background: var(--dsw-alias-brand-primary);
-  transition: width 0.2s ease;
-}
-
-.expiryRow {
-  margin-top: 2px;
-}
-
-.expiryLabel {
-  color: var(--dsw-alias-state-warn-label);
-}
-
-.bar {
-  display: block;
-  height: 4px;
-  border-radius: 2px;
-  background: var(--dsw-alias-bg-layer-3);
-  margin-top: 6px;
-  overflow: hidden;
-}
-
-.barFill {
-  display: block;
-  height: 100%;
-  border-radius: 2px;
-  background: var(--dsw-alias-state-warn-primary);
-}
-
-.creditLink {
-  display: inline-block;
-  margin-top: 8px;
-}
-
-/* 「购买积分包」跟在明细链接后面，隔开一点避免误点。 */
-.creditBuyLink {
-  margin-left: 14px;
-}
-
-.creditFooter {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
-  margin-top: 12px;
-  padding-top: 10px;
+.accountClear .danger {
+  color: var(--dsw-alias-state-error-primary);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent);
 }
 
 .creditHint {
@@ -467,7 +507,7 @@
   align-items: baseline;
   gap: 8px;
   margin-top: 24px;
-  padding-top: 12px;
+  padding-top: 16px;
   border-top: 0.5px solid var(--dsw-alias-border-l2);
 }
 
@@ -477,10 +517,20 @@
   padding-top: 0;
 }
 
+.displaySections > .section {
+  margin-top: 12px;
+  padding-bottom: 12px;
+}
+
+.displaySections .check > span:last-child {
+  white-space: normal;
+}
+
 .groupLabel {
   color: var(--dsw-alias-label-primary);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
 }
 
 .sectionHead {
@@ -488,12 +538,14 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
+  min-height: 24px;
 }
 
 .sectionLabel {
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
   font-weight: 500;
+  line-height: 20px;
 }
 
 .count {
@@ -504,10 +556,11 @@
 }
 
 .hint {
-  color: var(--dsw-alias-label-secondary);
-  font-size: 13px;
-  line-height: 20px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
   margin: 8px 0 0;
+  max-width: 760px;
 }
 
 .error {
@@ -554,6 +607,14 @@
   margin-top: 8px;
 }
 
+.modelChoices {
+  display: flex;
+  flex-direction: column;
+  margin-top: 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+}
+
 /* 模型行尾信息簇：靠右排，窄列时整体折到下一行。 */
 .choiceTail {
   margin-left: auto;
@@ -579,7 +640,7 @@
   align-items: center;
   gap: 8px;
   margin: 0 -6px;
-  padding: 5px 6px;
+  padding: 7px 6px;
   border-radius: var(--dsw-radius-sm);
 }
 
@@ -587,40 +648,86 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-/* 用量页顶部三个数字块：今日 token / 缓存命中 / 今日请求。 */
-.statGrid {
+.modelChoices .choiceRow {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  margin: 10px 0 14px;
+  grid-template-columns: minmax(0, 1fr) auto minmax(90px, auto) auto;
+  align-items: center;
+  gap: 0 10px;
+  margin: 0;
+  padding: 7px 12px;
+  border-radius: 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
 }
 
-.statCard {
+/* 收起态详情块高度为 0 也占网格行，行距只在展开时给，免得每行都被撑高。 */
+.modelChoices .choiceRowOpen {
+  background: var(--dsw-alias-interactive-bg-hover);
+  row-gap: 8px;
+}
+
+.modelChoices .choiceRow:last-child {
+  border-bottom: 0;
+}
+
+/* 四个格位都要写死行号：详情块在 DOM 里夹在按钮和尾簇之间且横跨整行，
+   只靠自动排布会把尾簇挤到下一行。 */
+.modelChoices .choiceRow .modelCheck {
+  grid-column: 1;
+  grid-row: 1;
+  flex: none;
+  min-width: 0;
+}
+
+.modelChoices .choiceRow .windowButton {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.modelChoices .choiceRow .choiceTail {
+  grid-column: 3 / -1;
+  grid-row: 1;
+  margin-left: 0;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+}
+
+.modelChoices .choiceRow .windowPopover {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+/* 用量摘要：一行行内统计，label 弱化、数值用表格数字，项间用 · 分隔。 */
+.statLine {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding: 8px 10px;
-  border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-md);
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 8px 0 12px;
+}
+
+.statItem {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
 }
 
 .statLabel {
   color: var(--dsw-alias-label-tertiary);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .statValue {
   color: var(--dsw-alias-label-primary);
-  font-size: 15px;
-  line-height: 20px;
+  font-size: 13px;
+  line-height: 18px;
   font-variant-numeric: tabular-nums;
+  font-weight: 600;
 }
 
 .statSub {
   color: var(--dsw-alias-label-tertiary);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -630,6 +737,7 @@
   flex-direction: column;
   gap: 2px;
   margin-top: 8px;
+  max-width: 520px;
 }
 
 .modelRow {
@@ -756,6 +864,7 @@
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 4px;
   margin: 8px 0 2px;
+  max-width: 340px;
 }
 
 .heatWeekday {
@@ -932,13 +1041,13 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Checkbox 自己带 <label><input><span>，这里只负责让它在行里撑开并省略号。 */
+/* 只省略 Checkbox 的文字，保留内部控件与焦点环。 */
 .check {
   flex: 1;
   min-width: 0;
 }
 
-.check > span {
+.check > span:last-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1054,8 +1163,7 @@
 /* 行内只留一枚按钮，滑块和输入框收进点击弹出的浮层里，不占行的横向空间。 */
 /* 规格紧跟模型名（两者都是「这是什么模型」）；右对齐交给行尾信息簇。 */
 .windowAnchor {
-  position: relative;
-  flex: none;
+  display: contents;
 }
 
 /* 模型行的复选框不伸展：名字贴着自己的规格，别把中间撑出一段空白。 */
@@ -1101,19 +1209,34 @@
 }
 
 .windowPopover {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  z-index: 40;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 200ms ease;
+  position: static;
+  z-index: auto;
+  width: auto;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.choiceRowOpen .windowPopover {
+  grid-template-rows: 1fr;
+}
+
+.windowPopoverInner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.windowPopoverBody {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  width: 208px;
-  padding: 10px;
-  background: var(--dsw-alias-bg-layer-2);
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md);
-  box-shadow: 0 6px 20px rgb(0 0 0 / 18%);
+  gap: 10px;
+  padding: 10px 0 2px;
 }
 
 .windowPopoverHead {
@@ -1131,12 +1254,40 @@
   color: var(--dsw-alias-label-primary);
 }
 
+/*
+ * 滑块做成账号页「积分进度条」同款：细轨道 + 主题色填充段，
+ * 小圆点滑块贴着填充前沿。填充比例由 JSX 写进 --range-fill。
+ */
 .windowRange {
-  width: 100%;
+  appearance: none;
+  -webkit-appearance: none;
+  width: 35%;
   height: 16px;
   margin: 0;
+  background: transparent;
   cursor: pointer;
-  accent-color: var(--dsw-alias-brand-primary);
+}
+
+.windowRange::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    var(--dsw-alias-state-business-primary) 0,
+    var(--dsw-alias-state-business-primary) var(--range-fill, 0%),
+    var(--dsw-alias-bg-module-platform) var(--range-fill, 0%),
+    var(--dsw-alias-bg-module-platform) 100%
+  );
+}
+
+.windowRange::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 10px;
+  height: 10px;
+  margin-top: -3px;
+  border-radius: 50%;
+  border: none;
+  background: var(--dsw-alias-state-business-primary);
 }
 
 .windowRange:disabled {
@@ -1148,6 +1299,8 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 35%;
+  min-width: 120px;
 }
 
 .windowUnit {
@@ -1221,6 +1374,20 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
+.concurrencyTip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: 50%;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10px;
+  line-height: 1;
+  cursor: help;
+}
+
 .concurrencyStepper {
   display: inline-flex;
   align-items: center;
@@ -1286,4 +1453,110 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.card :where(a, textarea):focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+
+@container codearts (max-width: 680px) {
+  .header {
+    flex-wrap: wrap;
+    padding: 14px;
+  }
+
+  .headerAside {
+    width: 100%;
+  }
+
+  .body {
+    margin: 0 14px;
+  }
+
+  .choiceRow {
+    position: relative;
+  }
+
+  .windowAnchor {
+    display: contents;
+  }
+
+  .windowPopover {
+    max-width: none;
+  }
+}
+
+@container codearts (max-width: 560px) {
+  .modelChoices .choiceRow {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  .modelChoices .choiceRow .choiceTail {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  .modelChoices .choiceRow .choiceTail .modelMeta {
+    display: none;
+  }
+
+  .modelChoices .choiceRow .windowPopover {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+
+@container codearts (max-width: 460px) {
+  .accLine {
+    grid-template-columns: 12px 30px minmax(0, 1fr) auto;
+  }
+
+  .accLine .accCred {
+    display: none;
+  }
+
+  .accDetailPad {
+    padding-left: 12px;
+  }
+
+  .tabs [role='tab'] {
+    padding: 6px 6px 8px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .header {
+    gap: 12px;
+  }
+
+  .listOps {
+    flex-wrap: wrap;
+  }
+
+  .modelRow {
+    grid-template-columns: minmax(0, 1fr) 48px 44px 50px;
+    gap: 6px;
+  }
+
+  .modelTrack {
+    display: none;
+  }
+
+  .kv,
+  .detailFoot,
+  .groupHead {
+    flex-wrap: wrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .repoStar,
+  .miniFill,
+  .modelFill,
+  .caret,
+  .accDetail,
+  .windowPopover {
+    transition: none;
+  }
 }

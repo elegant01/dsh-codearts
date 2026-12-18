@@ -46,20 +46,18 @@ export interface CodeArtsPanelPageInjected extends CodeArtsPluginCardInjected {
   backToConversation?: (() => void) | undefined
 }
 
-/** 侧边栏入口页：一个返回按钮 + 标题，正文直接复用设置里那张卡片。 */
+/** 侧边栏入口页：沿用宿主内容列，标题由插件卡片统一呈现。 */
 export function CodeArtsPanelPage({ t, backToConversation }: CodeArtsPanelPageInjected): React.ReactElement {
   return (
     <div className={styles.page}>
-      <div className={styles.head}>
-        {backToConversation !== undefined && (
+      {backToConversation !== undefined && (
+        <div className={styles.head}>
           <button type="button" className={styles.back} onClick={backToConversation}>
             <span className={styles.backCaret} aria-hidden="true" />
             {t('panelBack')}
           </button>
-        )}
-        <h1 className={styles.title}>{t('cardTitle')}</h1>
-        <p className={styles.desc}>{t('panelDesc')}</p>
-      </div>
+        </div>
+      )}
       <div className={styles.body}>
         <CodeArtsPluginCard t={t} />
       </div>

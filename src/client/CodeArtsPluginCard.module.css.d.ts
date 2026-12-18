@@ -1,58 +1,55 @@
 // 由 dsh-css 在构建时生成，别手改。
 declare const styles: {
-  readonly "accountCard": string
+  readonly "accCred": string
+  readonly "accCredLine": string
+  readonly "accCredMeta": string
+  readonly "accCredValue": string
+  readonly "accDetail": string
+  readonly "accDetailInner": string
+  readonly "accDetailPad": string
+  readonly "accItem": string
+  readonly "accLine": string
+  readonly "accList": string
+  readonly "accWho": string
   readonly "accountClear": string
-  readonly "accountClearHint": string
   readonly "accountConcurrencyInline": string
   readonly "accountConcurrencyLabel": string
-  readonly "accountEntry": string
-  readonly "accountGrid": string
   readonly "accountHint": string
-  readonly "accountInfo": string
   readonly "accountMenu": string
   readonly "accountMenuAnchor": string
   readonly "accountMenuItem": string
   readonly "accountName": string
   readonly "accountNameRow": string
-  readonly "accountRow": string
-  readonly "accountRowActions": string
+  readonly "accountSwitch": string
   readonly "accountToggle": string
-  readonly "accountToolbar": string
   readonly "actions": string
   readonly "area": string
   readonly "avatar": string
-  readonly "balance": string
-  readonly "balanceMeta": string
-  readonly "balanceRow": string
-  readonly "balanceUnit": string
-  readonly "bar": string
-  readonly "barFill": string
   readonly "body": string
   readonly "card": string
+  readonly "caret": string
   readonly "check": string
   readonly "choiceRow": string
+  readonly "choiceRowOpen": string
   readonly "choiceTail": string
   readonly "choices": string
   readonly "claimAllRow": string
+  readonly "codearts": string
   readonly "concurrencyButton": string
   readonly "concurrencyStepper": string
+  readonly "concurrencyTip": string
   readonly "concurrencyValue": string
   readonly "count": string
-  readonly "creditBlock": string
-  readonly "creditBuyLink": string
-  readonly "creditFooter": string
   readonly "creditHint": string
-  readonly "creditLink": string
-  readonly "creditRow": string
-  readonly "creditRows": string
   readonly "danger": string
   readonly "desc": string
+  readonly "detailFoot": string
+  readonly "displaySections": string
   readonly "doctorList": string
   readonly "doctorName": string
   readonly "doctorRow": string
   readonly "error": string
-  readonly "expiryLabel": string
-  readonly "expiryRow": string
+  readonly "expiringNumber": string
   readonly "field": string
   readonly "fieldLabel": string
   readonly "groupHead": string
@@ -71,13 +68,21 @@ declare const styles: {
   readonly "heatLegendChip": string
   readonly "heatWeekday": string
   readonly "hint": string
+  readonly "kv": string
   readonly "link": string
+  readonly "listHead": string
+  readonly "listHeadEnd": string
+  readonly "listOps": string
+  readonly "listTitle": string
   readonly "manual": string
   readonly "manualForm": string
   readonly "manualSummary": string
   readonly "meta": string
+  readonly "miniBar": string
+  readonly "miniFill": string
   readonly "modelChart": string
   readonly "modelCheck": string
+  readonly "modelChoices": string
   readonly "modelFill": string
   readonly "modelMeta": string
   readonly "modelName": string
@@ -89,6 +94,7 @@ declare const styles: {
   readonly "modelTrack": string
   readonly "name": string
   readonly "nameRow": string
+  readonly "open": string
   readonly "repoLink": string
   readonly "repoMark": string
   readonly "repoStar": string
@@ -98,18 +104,15 @@ declare const styles: {
   readonly "skeleton": string
   readonly "skeletonBreath": string
   readonly "skeletonRow": string
-  readonly "statCard": string
-  readonly "statGrid": string
+  readonly "statItem": string
   readonly "statLabel": string
+  readonly "statLine": string
   readonly "statSub": string
   readonly "statValue": string
   readonly "statusLine": string
   readonly "tabPanel": string
   readonly "tabs": string
   readonly "trendTip": string
-  readonly "updated": string
-  readonly "usageBar": string
-  readonly "usageFill": string
   readonly "usageTip": string
   readonly "usageTipName": string
   readonly "usageTipRow": string
@@ -124,7 +127,9 @@ declare const styles: {
   readonly "windowInput": string
   readonly "windowInputSet": string
   readonly "windowPopover": string
+  readonly "windowPopoverBody": string
   readonly "windowPopoverHead": string
+  readonly "windowPopoverInner": string
   readonly "windowPopoverRow": string
   readonly "windowPopoverValue": string
   readonly "windowRange": string

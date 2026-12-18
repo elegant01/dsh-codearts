@@ -17,14 +17,19 @@
   overflow: auto;
   padding: calc(28px + var(--dsh-frame-top-clearance, 0px)) clamp(16px, 2vw, 24px) 48px;
   color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-base);
+  /* 滚动条跟宿主皮肤走：没绑定这两个变量时 Chromium 会退回默认近黑滚动条。 */
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
 .head {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   margin: 0;
+  max-width: 760px;
 }
 
 .back {
@@ -63,28 +68,14 @@
   transform: rotate(45deg);
 }
 
-.title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  line-height: 1.4;
-}
-
-.desc {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-tertiary);
-}
-
 .body {
   width: 100%;
-  margin: 20px 0 0;
+  margin: 0;
+  max-width: 760px;
 }
 
 /*
- * 卡片自己带 max-width: 720px（设置页里宿主给的列就差不多这个宽，正好），但整页
- * 模式下中间列比它宽得多，照搬就会在右边留一大片空。这里是整页，让它铺满可用宽度。
+ * 卡片铺满内容列，整页内容上限由 body 控制，避免大屏上阅读跨度过长。
  */
 .body > div {
   width: 100%;
@@ -95,4 +86,11 @@
 .icon {
   display: block;
   flex: none;
+}
+
+@media (max-width: 680px) {
+  .page {
+    padding-right: 14px;
+    padding-left: 14px;
+  }
 }

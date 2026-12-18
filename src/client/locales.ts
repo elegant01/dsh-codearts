@@ -188,6 +188,7 @@ export interface CodeArtsSettingsKey {
   creditsUsedOfTotal: string
   creditsTotal: string
   creditsExpiringShort: string
+  creditsExpiringLabel: string
   creditsUpdated: string
   creditsReset: string
   creditsDetailLink: string
@@ -450,6 +451,7 @@ export const zh: CodeArtsSettingsKey = {
   creditsUsedOfTotal: '已用 {used} / {total}',
   creditsTotal: '总额度 {total}',
   creditsExpiringShort: '即将到期 {expiring}',
+  creditsExpiringLabel: '即将到期',
   creditsUpdated: '{time} 更新',
   creditsReset: '额度重置 {date}',
   creditsDetailLink: '查看积分明细 →',
@@ -526,8 +528,8 @@ export const zh: CodeArtsSettingsKey = {
   claimButtonDone: '今日已领',
   claimPending: '领取中…',
   claimAll: '全部账号领取',
-  claimHint: '每天可领一次签到积分，走官方福利中心接口（与客户端里那个「每日签到」同一件事）。',
-  claimHintAmount: '每天领一次 {amount} 积分，走官方福利中心接口（与客户端里那个「每日签到」同一件事）。',
+  claimHint: '每天可领一次签到积分。',
+  claimHintAmount: '每天领一次 {amount} 积分。',
   claimDone: '已领取 {amount} 积分',
   claimAlready: '今日已领，明天再来',
   claimUnavailable: '这个账号当前没有可领的签到活动',
@@ -701,6 +703,7 @@ export const en: CodeArtsSettingsKey = {
   creditsUsedOfTotal: '{used} of {total} used',
   creditsTotal: '{total} total',
   creditsExpiringShort: '{expiring} expiring',
+  creditsExpiringLabel: 'Expiring',
   creditsUpdated: 'updated {time}',
   creditsReset: 'Quota resets {date}',
   creditsDetailLink: 'View credit details →',
@@ -777,8 +780,8 @@ export const en: CodeArtsSettingsKey = {
   claimButtonDone: 'Claimed today',
   claimPending: 'Claiming…',
   claimAll: 'Claim for all accounts',
-  claimHint: 'Claim your check-in credits once a day through CodeArts’ welfare centre — the same check-in the official client does.',
-  claimHintAmount: 'Claim {amount} credits once a day through CodeArts’ welfare centre — the same check-in the official client does.',
+  claimHint: 'Claim your check-in credits once a day.',
+  claimHintAmount: 'Claim {amount} credits once a day.',
   claimDone: 'Claimed {amount} credits',
   claimAlready: 'Already claimed today — come back tomorrow',
   claimUnavailable: 'No check-in campaign available for this account',
