@@ -13,7 +13,7 @@
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
-  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
+  border: 0;
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-settings-card-fill);
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
@@ -211,10 +211,10 @@
   background: var(--dsw-alias-bg-module-platform);
 }
 
-/* 账号卡片列表：每号一张独立卡片，卡片之间留出间距不粘连。 */
+/* 账号卡片列表：固定两列，卡片内容在窄列内折行。 */
 .accList {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   margin-top: 10px;
 }
@@ -226,32 +226,12 @@
 
 .accLine {
   display: grid;
-  grid-template-columns: 12px 30px minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 10px;
-  padding: 9px 12px;
+  gap: 8px;
+  padding: 12px;
   border-radius: var(--dsw-radius-md);
-  cursor: pointer;
-}
-
-/* 展开指示箭头：头像左侧，随展开/收起旋转。 */
-.caret {
-  width: 7px;
-  height: 7px;
-  border-right: 1.5px solid var(--dsw-alias-label-tertiary);
-  border-bottom: 1.5px solid var(--dsw-alias-label-tertiary);
-  transform: rotate(-45deg);
-  transition: transform 120ms ease;
-  justify-self: center;
-}
-
-.accItem.open .caret {
-  transform: rotate(45deg);
-}
-
-.accItem.open .accLine {
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
+  background: var(--dsw-alias-bg-module-platform);
 }
 
 .accLine:hover {
@@ -365,37 +345,119 @@
   transition: width 0.2s ease;
 }
 
-/* 展开/收起用 grid 行高过渡（0fr ↔ 1fr），不用 max-height 硬猜内容高度。 */
 .accDetail {
-  display: grid;
-  grid-template-rows: 0fr;
-  transition: grid-template-rows 200ms ease;
-}
-
-.accItem.open .accDetail {
-  grid-template-rows: 1fr;
-}
-
-.accDetailInner {
-  overflow: hidden;
-  min-height: 0;
+  display: block;
 }
 
 .accDetailPad {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 2px 12px 12px 48px;
+  gap: 10px;
+  padding: 12px;
+}
+
+.quotaBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quotaRow,
+.quotaMain,
+.quotaMeta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.quotaMain {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.quotaValue {
+  color: var(--dsw-alias-label-primary);
+  font-size: 20px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.quotaLabel,
+.quotaMeta {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.expireBadge {
+  flex: none;
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent);
+  color: var(--dsw-alias-state-warn-primary);
+  padding: 3px 6px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.quotaProgress {
+  height: 5px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--dsw-alias-bg-module-platform);
+}
+
+.quotaProgress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--dsw-alias-state-business-primary);
+}
+
+.quotaMeta {
+  justify-content: space-between;
+  flex-wrap: wrap;
 }
 
 .kv {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 4px 16px;
+  gap: 8px;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
+}
+
+.divider {
+  height: 1px;
+  margin: 0 -12px;
+  background: var(--dsw-alias-border-l2);
+}
+
+.accountTags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+
+.accountLineMeta {
+  display: block;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.detailActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
 }
 
 .expiringNumber {
@@ -406,10 +468,19 @@
 .detailFoot {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: nowrap;
 }
 
+.accountActionButton {
+  box-sizing: border-box;
+  width: 72px;
+  min-width: 72px;
+  height: 28px;
+  justify-content: center;
+  padding: 0 8px;
+}
 
 /* 「启用」开关：和按钮同排，关闭即暂停（不参与轮转）。文字已去掉，只留图形。 */
 .accountToggle {
@@ -438,7 +509,7 @@
 
 .accountMenu {
   position: absolute;
-  top: calc(100% + 4px);
+  bottom: calc(100% + 4px);
   right: 0;
   z-index: 40;
   display: flex;
@@ -1364,8 +1435,9 @@
 .accountConcurrencyInline {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  margin-top: 2px;
+  margin: 0 0 0 auto;
 }
 
 .accountConcurrencyLabel {
@@ -1461,6 +1533,10 @@
 }
 
 @container codearts (max-width: 680px) {
+  .accList {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .header {
     flex-wrap: wrap;
     padding: 14px;
@@ -1509,15 +1585,16 @@
 
 @container codearts (max-width: 460px) {
   .accLine {
-    grid-template-columns: 12px 30px minmax(0, 1fr) auto;
+    grid-template-columns: 30px minmax(0, 1fr) auto;
+    padding: 10px;
   }
 
-  .accLine .accCred {
-    display: none;
+  .accountNameRow {
+    flex-wrap: wrap;
   }
 
   .accDetailPad {
-    padding-left: 12px;
+    padding: 10px;
   }
 
   .tabs [role='tab'] {

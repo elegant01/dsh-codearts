@@ -1004,14 +1004,6 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
   const [flagBusy, setFlagBusy] = useState<string | null>(null)
   /** 展开了行尾「⋯」菜单的账号 id（同一时间只开一个）。 */
   const [accountMenuFor, setAccountMenuFor] = useState<string | null>(null)
-  // 账号行展开态：null = 还没点过，默认只展开第一个号。
-  const [openAccountIds, setOpenAccountIds] = useState<readonly string[] | null>(null)
-  const toggleAccountOpen = (id: string): void => {
-    setOpenAccountIds(current => {
-      const base = current ?? (accounts.length > 0 ? [accounts[0].id] : [])
-      return base.includes(id) ? base.filter(x => x !== id) : [...base, id]
-    })
-  }
   const [doctor, setDoctor] = useState<CodeArtsDoctorReport | null>(null)
   const [doctorBusy, setDoctorBusy] = useState(false)
   const [doctorError, setDoctorError] = useState<string | null>(null)
@@ -1999,10 +1991,7 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                   </div>
                 )}
 
-                {/*
-                  每个号一张独立卡片：收起时只占一行（头像/名字/余额/开关），
-                  点行展开才露出积分明细、签到和 ⋯。
-                */}
+                {/* 每个账号卡片始终展示完整额度与操作信息。 */}
                 <div className={styles.accList}>
                   {accounts.map((account, accountIndex) => {
                     const accountLine = accountMeta(account)
@@ -2017,23 +2006,9 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                       ? Math.min(100, Math.max(0, (c.total.used / c.total.total) * 100))
                       : 0
                     const updated = formatClock(c?.fetchedAt)
-                    const open = (openAccountIds ?? (accounts.length > 0 ? [accounts[0].id] : [])).includes(account.id)
                     return (
-                      <div key={account.id} className={open ? `${styles.accItem} ${styles.open}` : styles.accItem}>
-                        <div
-                          className={styles.accLine}
-                          role="button"
-                          tabIndex={0}
-                          aria-expanded={open}
-                          onClick={() => toggleAccountOpen(account.id)}
-                          onKeyDown={(event) => {
-                            if (event.key === 'Enter' || event.key === ' ') {
-                              event.preventDefault()
-                              toggleAccountOpen(account.id)
-                            }
-                          }}
-                        >
-                          <span className={styles.caret} aria-hidden="true" />
+                      <div key={account.id} className={styles.accItem}>
+                        <div className={styles.accLine}>
                           <span className={styles.avatar} data-tone={accountIndex % 4} aria-hidden="true">
                             {Array.from(accountName(account))[0] ?? '*'}
                           </span>
@@ -2045,35 +2020,21 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                               {account.stale && <Tag>{t('accountNeedsSignIn')}</Tag>}
                               {!account.signable && <Tag>{t('accountNoKey')}</Tag>}
                             </span>
-                            {accountLine !== '' && <span className={styles.meta}>{accountLine}</span>}
-                          </div>
-                          {credit !== undefined && (
-                            <div className={styles.accCred}>
-                              <span className={styles.accCredLine}>
-                                <span className={styles.accCredValue}>
-                                  {c !== undefined ? formatCredits(c.total.remain) : '—'}
-                                </span>
-                                {c !== undefined && (
-                                  <span className={styles.accCredMeta}>
-                                    {t('creditsUsed', { used: formatCredits(c.total.used) })}
-                                  </span>
+                            {c !== undefined && (
+                              <span className={styles.accountTags}>
+                                {c !== undefined && <Tag tone="outline">{c.planName}</Tag>}
+                                {c?.agentTeamTrial !== undefined && c.agentTeamTrial.trialDaysLeft !== null && (
+                                  <Tag tone={c.agentTeamTrial.enabled ? 'info' : 'outline'}>
+                                    {t('creditsAgentTeamTrial', {
+                                      left: c.agentTeamTrial.trialDaysLeft,
+                                      total: c.agentTeamTrial.trialDays,
+                                    })}
+                                  </Tag>
                                 )}
                               </span>
-                              <span className={styles.miniBar} aria-hidden="true">
-                                <span className={styles.miniFill} style={{ width: `${usedRatio}%` }} />
-                              </span>
-                            </div>
-                          )}
-                          {/*
-                            开关留在收起行：参与轮转是高频状态，收进详情每次都要先展开。
-                            点击要拦掉，不然会触发行展开。
-                          */}
-                          <span
-                            className={styles.accountToggle}
-                            title={t('accountEnabled')}
-                            onClick={event => event.stopPropagation()}
-                            onKeyDown={event => event.stopPropagation()}
-                          >
+                            )}
+                          </div>
+                          <span className={styles.accountToggle} title={t('accountEnabled')}>
                             <Switch
                               className={styles.accountSwitch}
                               checked={!account.paused}
@@ -2083,9 +2044,37 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                             />
                           </span>
                         </div>
-                        <div className={styles.accDetail} aria-hidden={!open} inert={!open}>
-                          <div className={styles.accDetailInner}>
+                        <div className={styles.accDetail}>
                           <div className={styles.accDetailPad}>
+                          {credit !== undefined && (
+                            <div className={styles.quotaBlock}>
+                              <div className={styles.quotaRow}>
+                                <span className={styles.quotaMain}>
+                                  <strong className={styles.quotaValue}>
+                                    {c !== undefined ? formatCredits(c.total.remain) : '—'}
+                                  </strong>
+                                  {c !== undefined && (
+                                    <span className={styles.quotaLabel}>
+                                      {t('creditsTotal', { total: formatCredits(c.total.total) })}
+                                      {' · '}{t('creditsUsed', { used: formatCredits(c.total.used) })}
+                                    </span>
+                                  )}
+                                </span>
+                                {expiring > 0 && (
+                                  <span className={styles.expireBadge}>
+                                    {t('creditsExpiringLabel')} {formatCredits(expiring)}
+                                  </span>
+                                )}
+                              </div>
+                              {c !== undefined && <span className={styles.quotaProgress} aria-label={`${formatCredits(c.total.used)} / ${formatCredits(c.total.total)}`}>
+                                <span style={{ width: `${usedRatio}%` }} />
+                              </span>}
+                              <div className={styles.quotaMeta}>
+                                {c?.periodEnd !== undefined && <span>{t('creditsReset', { date: c.periodEnd })}</span>}
+                                {updated !== '' && <span>{t('creditsUpdated', { time: updated })}</span>}
+                              </div>
+                            </div>
+                          )}
                           <div className={styles.kv}>
                             <span>
                               {t('accountToday', {
@@ -2133,37 +2122,17 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                               </span>
                             )}
                           </div>
+                          <div className={styles.divider} />
                           {credit !== undefined && (
                             <>
-                              {c !== undefined ? (
-                                <div className={styles.kv}>
-                                  <span>{t('creditsTotal', { total: formatCredits(c.total.total) })}</span>
-                                  {c.periodEnd !== undefined && <span>{t('creditsReset', { date: c.periodEnd })}</span>}
-                                  {expiring > 0 && (
-                                    <span>
-                                      {t('creditsExpiringLabel')}{' '}
-                                      <span className={styles.expiringNumber}>{formatCredits(expiring)}</span>
-                                    </span>
-                                  )}
-                                  {snapshot?.tokens !== undefined && (
-                                    <span>
-                                      {t('creditsTokensToday', {
-                                        used: formatCredits(snapshot.tokens.dailyUsed),
-                                        limit: formatCredits(snapshot.tokens.dailyLimit),
-                                      })}
-                                      {' · '}
-                                      {t('creditsTokensBalance', { balance: formatCredits(snapshot.tokens.balance) })}
-                                    </span>
-                                  )}
-                                  {updated !== '' && <span>{t('creditsUpdated', { time: updated })}</span>}
-                                </div>
-                              ) : (
+                              {c === undefined && (
                                 <p className={styles.creditHint}>
                                   {t('creditsUnavailable', { message: creditErrorText(credit.creditsError ?? '', t) })}
                                 </p>
                               )}
                               <div className={styles.detailFoot}>
                                 <Button
+                                  className={styles.accountActionButton}
                                   variant="primary"
                                   size="sm"
                                   disabled={claimingId === account.id || claimingId === CLAIM_ALL || claimedToday}
@@ -2175,20 +2144,13 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                                       ? t('claimButtonDone')
                                       : t('claimButton')}
                                 </Button>
-                                {c !== undefined && <Tag tone="outline">{c.planName}</Tag>}
-                                {c?.agentTeamTrial !== undefined && c.agentTeamTrial.trialDaysLeft !== null && (
-                                  <Tag tone={c.agentTeamTrial.enabled ? 'info' : 'outline'}>
-                                    {t('creditsAgentTeamTrial', {
-                                      left: c.agentTeamTrial.trialDaysLeft,
-                                      total: c.agentTeamTrial.trialDays,
-                                    })}
-                                  </Tag>
-                                )}
+                                <span className={styles.detailActions}>
                                 {/*
                                   「重新登录」把新凭证写回这一条：以前只有删除，凭证一过期
                                   就只能删掉再加回来，顺序和备注全丢。
                                 */}
                                 <Button
+                                  className={styles.accountActionButton}
                                   variant={account.stale ? 'primary' : 'outline'}
                                   size="sm"
                                   disabled={busy || loginPending}
@@ -2204,6 +2166,7 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                                 */}
                                 <span className={styles.accountMenuAnchor} data-account-menu>
                                   <Button
+                                    className={styles.accountActionButton}
                                     variant="outline"
                                     size="sm"
                                     aria-expanded={accountMenuFor === account.id}
@@ -2260,12 +2223,14 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                                     </div>
                                   )}
                                 </span>
+                                </span>
                               </div>
                               {/*
                                 金额别写死：上游的每日签到活动会变（2026-11-13 实测已经是「每日签到领100积分」，
                                 而文案还写着 1000 —— 那是另一条「推荐码上有礼」活动的数）。welfare.amount 就来自
                                 同一次 delivery 请求，直接用；拉不到时才退回到不带数字的说法。
                               */}
+                              {accountLine !== '' && <span className={styles.accountLineMeta}>{accountLine}</span>}
                               <p className={styles.creditHint}>
                                 {claimResults[account.id] ?? (claimAmount > 0
                                   ? t('claimHintAmount', { amount: formatCredits(claimAmount) })
@@ -2273,7 +2238,6 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                               </p>
                             </>
                           )}
-                          </div>
                           </div>
                         </div>
                       </div>

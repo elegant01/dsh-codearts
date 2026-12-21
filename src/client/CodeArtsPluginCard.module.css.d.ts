@@ -5,22 +5,24 @@ declare const styles: {
   readonly "accCredMeta": string
   readonly "accCredValue": string
   readonly "accDetail": string
-  readonly "accDetailInner": string
   readonly "accDetailPad": string
   readonly "accItem": string
   readonly "accLine": string
   readonly "accList": string
   readonly "accWho": string
+  readonly "accountActionButton": string
   readonly "accountClear": string
   readonly "accountConcurrencyInline": string
   readonly "accountConcurrencyLabel": string
   readonly "accountHint": string
+  readonly "accountLineMeta": string
   readonly "accountMenu": string
   readonly "accountMenuAnchor": string
   readonly "accountMenuItem": string
   readonly "accountName": string
   readonly "accountNameRow": string
   readonly "accountSwitch": string
+  readonly "accountTags": string
   readonly "accountToggle": string
   readonly "actions": string
   readonly "area": string
@@ -43,12 +45,15 @@ declare const styles: {
   readonly "creditHint": string
   readonly "danger": string
   readonly "desc": string
+  readonly "detailActions": string
   readonly "detailFoot": string
   readonly "displaySections": string
+  readonly "divider": string
   readonly "doctorList": string
   readonly "doctorName": string
   readonly "doctorRow": string
   readonly "error": string
+  readonly "expireBadge": string
   readonly "expiringNumber": string
   readonly "field": string
   readonly "fieldLabel": string
@@ -94,7 +99,13 @@ declare const styles: {
   readonly "modelTrack": string
   readonly "name": string
   readonly "nameRow": string
-  readonly "open": string
+  readonly "quotaBlock": string
+  readonly "quotaLabel": string
+  readonly "quotaMain": string
+  readonly "quotaMeta": string
+  readonly "quotaProgress": string
+  readonly "quotaRow": string
+  readonly "quotaValue": string
   readonly "repoLink": string
   readonly "repoMark": string
   readonly "repoStar": string
