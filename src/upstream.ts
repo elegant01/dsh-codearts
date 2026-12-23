@@ -50,6 +50,8 @@ const EP_THIRD_PARTY_MODELS = '/v1/third-party-model/model/list'
 const EP_THINKING_VARIANTS = '/v1/model/thinking-variants'
 /** 排队位置（26.10.0 新增）：按 chat_id 查这条请求在上游队里的排位。 */
 const EP_QUEUE_STATUS = '/api/v1/queue/status'
+/** 模型忙碌表（26.12.200 新增）：GET 返回 `{模型名: bool}`，true = 该模型上游正忙。 */
+const EP_QUEUE_WAIT_QUERY = '/api/v1/queue/wait/query'
 /**
  * 当前登录身份。**必须带 `/snap-manager` 前缀**：2026-09-30 实测
  * `/v1/current/user` 是 APIG.0101（未发布），`/snap-manager/v1/current/user`
@@ -57,6 +59,12 @@ const EP_QUEUE_STATUS = '/api/v1/queue/status'
  * （它另有 STS 的 `/v5/caller-identity`，但那条对 STS 临时凭证返回 401）。
  */
 const EP_CURRENT_USER = '/snap-manager/v1/current/user'
+/**
+ * 模型维度用量（26.12.200 新增）：`GET /snap-manager/v1/statistics/plugin/models`。
+ * 返回 `{spec_version, ultimate_model:{monthly_quota}, model_metrics:[{model_id, invoke_count, available, ...}]}`。
+ * 官方拿它把每模型的调用次数/可用态合并进模型列表；我们用于卡片模型页的「已用 N 次」。
+ */
+const EP_STATISTICS_PLUGIN_MODELS = '/snap-manager/v1/statistics/plugin/models'
 
 export type UpstreamErrorKind = 'hard_credit' | 'soft_rate' | 'gate_rate' | 'session_dead' | 'iam_stale' | 'not_found' | 'server' | 'client'
 
@@ -2172,4 +2180,92 @@ export async function claimDailyWelfare(
     amount: 0,
     message: resp.message,
   }
+}
+
+/**
+ * 模型忙碌表（26.12.200 新增）：`GET /api/v1/queue/wait/query`。
+ *
+ * 官方 `getModelBusyStatus` 的直连版：返回 `{模型名: 是否忙碌}`。上游对每个模型的
+ * 排队是独立的，被拒文案只能告诉你「你排在第 N 位」，这张表能在发请求**之前**就
+ * 看出哪个模型正忙 —— 卡片拿它把「事后报错」变「事前预告」。
+ *
+ * 鉴权与排队接口同路：`x-auth-token` + AK/SK 签名（只带 token 会 APIG.0301）。
+ * 拉不到返回 undefined：忙碌指示是锦上添花，不该让它把状态接口拖垮。
+ */
+export async function fetchQueueWait(
+  credential: CodeArtsResolved,
+  signal?: AbortSignal,
+): Promise<Record<string, boolean> | undefined> {
+  try {
+    const resp = await signedGet(`${SNAP_HOST}${EP_QUEUE_WAIT_QUERY}`, credential, undefined, signal)
+    if (!resp.ok) return undefined
+    const parsed: unknown = JSON.parse(resp.text)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+    const busy: Record<string, boolean> = {}
+    for (const [model, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'boolean') busy[model] = value
+    }
+    return busy
+  } catch {
+    return undefined
+  }
+}
+
+/** 一条模型维度的用量（`statistics/plugin/models` 的 model_metrics 项）。 */
+export interface CodeArtsModelMetric {
+  modelId: string
+  modelName: string
+  /** 本周期调用次数（上游不给时 undefined —— -1 表示不适用，见 nonNegative 口径）。 */
+  invokeCount?: number
+  /** 上游判定该模型当前可用。 */
+  available?: boolean
+  /** 模型状态（normal / ...，原值透传）。 */
+  status?: string
+}
+
+/**
+ * 模型维度用量（26.12.200 新增）：`GET /snap-manager/v1/statistics/plugin/models`。
+ *
+ * 鉴权与积分统计同路（snap-manager 系必须 AK/SK 签名，见 credits.ts 头注）。
+ * 解析对形状宽容：`model_metrics` 不是数组、或一条都没有 model_id 时返回 undefined，
+ * 调用方（credits）据此省略字段而不是渲染一排 0。
+ */
+export async function fetchModelMetrics(
+  credential: CodeArtsResolved,
+  signal?: AbortSignal,
+): Promise<CodeArtsModelMetric[] | undefined> {
+  const resp = await signedGet(
+    `${SNAP_HOST}${EP_STATISTICS_PLUGIN_MODELS}`,
+    credential,
+    undefined,
+    signal,
+  )
+  if (!resp.ok) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(resp.text)
+  } catch {
+    return undefined
+  }
+  const body = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {}
+  const rows = body.model_metrics
+  if (!Array.isArray(rows)) return undefined
+  const metrics: CodeArtsModelMetric[] = []
+  for (const row of rows) {
+    if (typeof row !== 'object' || row === null) continue
+    const raw = row as Record<string, unknown>
+    const modelId = typeof raw.model_id === 'string' && raw.model_id !== '' ? raw.model_id : undefined
+    if (modelId === undefined) continue
+    const invokeCount = typeof raw.invoke_count === 'number' && Number.isFinite(raw.invoke_count) && raw.invoke_count >= 0
+      ? raw.invoke_count
+      : undefined
+    metrics.push({
+      modelId,
+      modelName: typeof raw.model_name === 'string' && raw.model_name !== '' ? raw.model_name : modelId,
+      ...(invokeCount === undefined ? {} : { invokeCount }),
+      ...(raw.available === true || raw.available === false ? { available: raw.available } : {}),
+      ...(typeof raw.status === 'string' && raw.status !== '' ? { status: raw.status } : {}),
+    })
+  }
+  return metrics.length === 0 ? undefined : metrics
 }

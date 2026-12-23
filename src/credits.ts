@@ -22,12 +22,16 @@
 
 import {
   SNAP_HOST,
+  fetchModelMetrics,
   fetchWelfareCampaigns,
   isWelfareClaimedStatus,
   pickDailyWelfareCampaign,
   signedGet,
+  type CodeArtsModelMetric,
   type CodeArtsResolved,
 } from './upstream.ts'
+
+export type { CodeArtsModelMetric } from './upstream.ts'
 
 /** 福利网关：token 余额接口在这里（与 benefit/claim、gateway/config 同一个 host）。 */
 export const BENEFIT_GATEWAY_HOST = 'https://opengw.developer.huaweicloud.com'
@@ -118,6 +122,11 @@ export interface CodeArtsCreditSnapshot {
   tokens?: CodeArtsTokenQuota
   /** 没有这个活动（或账号是 token 套餐）时为 undefined。 */
   welfare?: CodeArtsDailyWelfare
+  /**
+   * 模型维度用量（26.12.200 `statistics/plugin/models`）。
+   * 拉不到时缺省 —— 用量明细是锦上添花，不该把积分数字一起拖没。
+   */
+  modelMetrics?: readonly CodeArtsModelMetric[]
 }
 
 /** 缓存里的一个结果：成功给值，失败给消息 —— 失败也要能被卡片看见。 */
@@ -276,7 +285,7 @@ export async function fetchCredits(
   credential: CodeArtsResolved,
   signal?: AbortSignal,
 ): Promise<CodeArtsCreditSnapshot> {
-  const [statistics, balance, welfare] = await Promise.all([
+  const [statistics, balance, welfare, modelMetrics] = await Promise.all([
     signedGet(`${SNAP_HOST}${EP_STATISTICS_PLUGIN}`, credential, undefined, signal),
     signedGet(`${BENEFIT_GATEWAY_HOST}${EP_TOKEN_BALANCE}`, credential, undefined, signal).catch(
       () => ({ ok: false as const, status: 0, message: 'request failed' }),
@@ -293,6 +302,8 @@ export async function fetchCredits(
         } satisfies CodeArtsDailyWelfare
       })
       .catch(() => undefined),
+    // 模型维度用量（26.12.200）：同样附带性质，失败不影响积分主数字。
+    fetchModelMetrics(credential, signal).catch(() => undefined),
   ])
   if (!statistics.ok) throw errorOf('statistics', statistics)
   const credits = parseCreditStatistics(safeJson(statistics.text))
@@ -302,6 +313,7 @@ export async function fetchCredits(
     credits,
     ...tokens === undefined ? {} : { tokens },
     ...welfare === undefined ? {} : { welfare },
+    ...modelMetrics === undefined ? {} : { modelMetrics },
   }
 }
 

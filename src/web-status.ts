@@ -45,7 +45,13 @@ import {
   markModelUnavailable,
   modelUnavailableReason,
 } from './catalog.ts'
-import { fetchCallerIdentity, type CallerIdentity, type CodeArtsWelfareState } from './upstream.ts'
+import {
+  fetchCallerIdentity,
+  fetchQueueWait,
+  type CallerIdentity,
+  type CodeArtsModelMetric,
+  type CodeArtsWelfareState,
+} from './upstream.ts'
 import { startLogin, type LoginSession, type OAuthToken } from './oauth.ts'
 // 领取结果里的 state 也是卡片要认的契约，同上不外露 upstream 模块。
 export type { CodeArtsWelfareState } from './upstream.ts'
@@ -131,6 +137,11 @@ export interface CodeArtsModelChoice {
   /** 支持图片输入（卡片据此挂「识图」Tag；纯文本模型缺省）。 */
   supportsImages?: boolean
   /**
+   * 本周期累计调用次数（26.12.200 `statistics/plugin/models`，上游字段 invoke_count）。
+   * 没拉到 / 上游没给时缺省 —— 卡片就不显示次数，不显示「已用 0」假装是数据。
+   */
+  invokeCount?: number
+  /**
    * 上下文窗口（生效值：用户覆盖或实测上界压低之后的结果）。
    *
    * 卡片用它显示「1M 上下文」这类规格，也是窗口输入框的当前值。
@@ -160,7 +171,7 @@ export interface CodeArtsModelChoice {
 
 /** enabled-models 路由返回的 selection 文档（与 codebuddy 的 shape 对齐）。 */
 export interface CodeArtsModelSelection {
-  choices: { id: string; name: string; enabled: boolean; benefit?: boolean; blocked?: boolean; ratio?: string; supportsImages?: boolean; contextWindow?: number; contextWindowDiscovered?: number; contextWindowOverride?: number; maxTokens?: number; maxTokensDiscovered?: number; maxTokensOverride?: number; error?: string }[]
+  choices: { id: string; name: string; enabled: boolean; benefit?: boolean; blocked?: boolean; ratio?: string; supportsImages?: boolean; invokeCount?: number; contextWindow?: number; contextWindowDiscovered?: number; contextWindowOverride?: number; maxTokens?: number; maxTokensDiscovered?: number; maxTokensOverride?: number; error?: string }[]
   /** 已选子集是否小于全集（卡片据此显示不同提示）。 */
   restricted: boolean
   /** 是否可写（无 settings provider 时为 false，卡片只读）。 */
@@ -187,6 +198,7 @@ export function selectionOf(
     blocked: m.blocked,
     ratio: m.ratio,
     supportsImages: m.supportsImages,
+    ...(m.invokeCount === undefined ? {} : { invokeCount: m.invokeCount }),
     contextWindow: m.contextWindow,
     contextWindowDiscovered: m.contextWindowDiscovered,
     contextWindowOverride: m.contextWindowOverride,
@@ -203,12 +215,18 @@ export function selectionOf(
 function choicesOf(deps: CodeArtsStatusRouteOptions): CodeArtsModelChoice[] {
   const overrides = deps.contextWindowOverrides?.()
   const maxOverrides = deps.maxTokensOverrides?.()
+  // 模型用量按 modelId 对齐（当前账号的缓存快照，peek 不触发请求）。
+  const metricsById = new Map<string, number>()
+  for (const metric of deps.modelMetrics?.() ?? []) {
+    if (metric.invokeCount !== undefined) metricsById.set(metric.modelId, metric.invokeCount)
+  }
   return deps.models().map(m => {
     const benefit = isBenefitModel(m.id)
     const ratio = creditRatioLabel(m.ratio, benefit)
     const error = modelUnavailableReason(m.id)
     const override = contextWindowOverrideFor(overrides, m.id)
     const maxOverride = overrideValueFor(maxOverrides, m.id)
+    const invokeCount = metricsById.get(m.id)
     return {
       id: m.id,
       name: m.name,
@@ -216,6 +234,7 @@ function choicesOf(deps: CodeArtsStatusRouteOptions): CodeArtsModelChoice[] {
       blocked: isBenefitBlocked(m.id),
       ...(ratio === undefined ? {} : { ratio }),
       ...(m.supportsImages === true ? { supportsImages: true } : {}),
+      ...(invokeCount === undefined ? {} : { invokeCount }),
       ...(m.contextWindowKnown === true ? { contextWindow: m.contextWindow } : {}),
       // 生效值和上游标称值不同才带原值：卡片据此把输入框还原成「跟随上游」。
       ...(m.contextWindowDiscovered === undefined ? {} : { contextWindowDiscovered: m.contextWindowDiscovered }),
@@ -404,6 +423,12 @@ export interface CodeArtsWebStatus {
    */
   creditsByAccount?: readonly CodeArtsAccountCredits[]
   /**
+   * 模型忙碌表（26.12.200 `queue/wait/query`，按当前轮转账号拉取）。
+   * `true` = 该模型上游此刻有排队。拉不到 / 超过 10 秒 TTL 的旧值一律省略：
+   * 忙碌指示是事前预告，拿不到就静默收起，不制造「好像出事了」的观感。
+   */
+  modelBusy?: Record<string, boolean>
+  /**
    * 对话底部那一行的显隐开关。省略 = 都显示（老宿主/老配置保持原有行为）。
    * 底部条本来就在轮询这个接口，所以开关搭车下发，不用多开一条链路。
    */
@@ -487,6 +512,11 @@ export interface CodeArtsWebModelBadge {
    * 需要把这两件事分开拿，所以这里单列一个字段而不是让客户端去拆名字。
    */
   ratio?: string
+  /**
+   * 本周期已调用次数（26.12.200 `statistics/plugin/models` 的 invoke_count，
+   * 按当前轮转账号对齐）。上游没给（-1 口径 / 接口失败）时缺省，不渲染 0。
+   */
+  invokeCount?: number
 }
 
 /** 体检里的一条检查。`id` 是稳定标识，卡片按它选本地化文案。 */
@@ -536,6 +566,12 @@ export interface CodeArtsStatusRouteOptions {
    * 省略则卡片不显示积分区块。
    */
   credits?: (signal?: AbortSignal) => Promise<readonly CodeArtsAccountCredits[]>
+  /**
+   * 当前账号的模型用量（26.12.200 `statistics/plugin/models`），从积分缓存 peek：
+   * 同步、不触发请求 —— 模型目录接口不该因为附带信息去等一次上游往返。
+   * 没拉到过（冷缓存）/省略时，choices 不带 invokeCount，卡片就不显示次数。
+   */
+  modelMetrics?: () => readonly CodeArtsModelMetric[] | undefined
   /**
    * 领每日签到积分（福利中心 /v1/ops/delivery + /v1/ops/claim）。
    * 省略 id 时逐个可用账号都领一遍；上游按天去重，重复领返回 already。
@@ -909,6 +945,27 @@ function usageOf(deps: CodeArtsStatusRouteOptions): CodeArtsWebUsage {
 }
 
 /**
+ * 忙碌表的 10 秒缓存（模块级）：卡片 30 秒一轮询 status，忙碌表每次都现拉会把
+ * `queue/wait/query` 打成高频接口；10 秒足够把「事前预告」保持在合理新鲜度，
+ * 又不至于在多账号轮转下放大请求量。值是「成功拉到的表」，null 表示上一轮没拉到。
+ */
+let modelBusyCache: { table: Record<string, boolean>; at: number } | null = null
+const MODEL_BUSY_TTL_MS = 10_000
+
+/** 把 credits 快照里的模型用量按模型 id 合进底栏 badge（有就加，没有不动）。 */
+function withInvokeCount(
+  badges: readonly CodeArtsWebModelBadge[],
+  metrics?: readonly CodeArtsModelMetric[],
+): CodeArtsWebModelBadge[] {
+  if (metrics === undefined || metrics.length === 0) return [...badges]
+  const countOf = new Map(metrics.map(m => [m.modelId, m.invokeCount]))
+  return badges.map(badge => {
+    const count = countOf.get(badge.id)
+    return count === undefined ? badge : { ...badge, invokeCount: count }
+  })
+}
+
+/**
  * 积分区块。
  *
  * 积分是「锦上添花」：拉不到也绝不能把状态接口本身拖垮，所以失败一律降级成
@@ -973,7 +1030,31 @@ async function buildStatus(deps: CodeArtsStatusRouteOptions, force = false): Pro
   }
   // 没有可用账号时不问积分：凭证都过期了，问了也是白跑一趟（还得等超时）。
   if (!usable) return { status: 'expired', ...identity, ...compat }
-  return { status: 'signed-in', ...identity, ...compat, ...await creditsOf(deps, force) }
+  const creditView = await creditsOf(deps, force)
+  // 模型用量挂在每份账号快照上（fetchCredits 里拉取），这里按「当前轮转账号」的那份
+  // 合进底栏 badge；忙碌表单独拉（10 秒缓存，失败静默）。两者都缺席时字段直接不出现。
+  // 当前账号 = order 里的第一个（与 store.current() 同源），busy 请求要用 ResolvedCredential。
+  const currentAccountId = (await deps.store.ids())[0]
+  const busyCredential = currentAccountId === undefined ? undefined : await deps.store.resolve(currentAccountId)
+  const primaryMetrics = creditView.credits?.modelMetrics
+  const modelsWithUsage = withInvokeCount(models, primaryMetrics)
+  const busy =
+    busyCredential === undefined
+      ? undefined
+      : modelBusyCache !== null && Date.now() - modelBusyCache.at < MODEL_BUSY_TTL_MS
+        ? modelBusyCache.table
+        : await fetchQueueWait(busyCredential).then(table => {
+            if (table !== undefined) modelBusyCache = { table, at: Date.now() }
+            return table
+          })
+  return {
+    status: 'signed-in',
+    ...identity,
+    models: modelsWithUsage,
+    ...busy === undefined || Object.keys(busy).length === 0 ? {} : { modelBusy: busy },
+    ...compat,
+    ...creditView,
+  }
 }
 
 /** GET /api/codearts/status */

@@ -36,6 +36,8 @@ interface ModelChoice {
   ratio?: string
   /** 支持图片输入（挂「识图」Tag；纯文本模型缺省）。 */
   supportsImages?: boolean
+  /** 本周期累计调用次数（26.12.200 statistics/plugin/models）；没拉到时缺省不显示。 */
+  invokeCount?: number
   /** 上游今天判定该模型不可用的原因（挂「异常」Tag，悬浮显示）。 */
   error?: string
   /** 上游返回的上下文窗口；undefined 表示没返回（后端那个 32768 是兜底值，不能当真）。 */
@@ -2484,6 +2486,9 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                             不是每条都得扫一遍色块），窄列时整簇换到下一行。
                           */}
                           <span className={styles.choiceTail}>
+                            {status?.modelBusy?.[choice.id] === true && (
+                              <Tag tone="warning">{t('modelBusyNow')}</Tag>
+                            )}
                             {choice.benefit === true && (
                               <Tag tone={choice.blocked === true ? 'warning' : 'success'}>
                                 {choice.blocked === true ? t('benefitBlocked') : t('benefit')}
@@ -2494,9 +2499,17 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                                 <Tag tone="warning">{t('modelError')}</Tag>
                               </span>
                             )}
-                            {(choice.ratio !== undefined || choice.supportsImages === true) && (
+                            {(choice.ratio !== undefined ||
+                              choice.supportsImages === true ||
+                              choice.invokeCount !== undefined) && (
                               <span className={styles.modelMeta}>
-                                {[choice.ratio, choice.supportsImages === true ? t('modelImages') : undefined]
+                                {[
+                                  choice.ratio,
+                                  choice.supportsImages === true ? t('modelImages') : undefined,
+                                  choice.invokeCount !== undefined
+                                    ? t('modelInvoked', { n: choice.invokeCount })
+                                    : undefined,
+                                ]
                                   .filter(Boolean)
                                   .join(' · ')}
                               </span>

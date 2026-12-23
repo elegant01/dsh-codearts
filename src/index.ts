@@ -359,6 +359,9 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
   /** /status 是卡片与对话底部都会轮询的接口，积分慢请求不能把它拖成转圈。 */
   const CREDIT_TIMEOUT_MS = 8_000
 
+  /** 最近一次 loadCredits 见到的「当前账号」（order 第一个）；还没拉过积分时 undefined。 */
+  let currentCreditAccountId: string | undefined
+
   /**
    * 领取签到积分的单号预算。福利中心偶尔很慢（要拉活动列表再认领），给足 20 秒，
    * 但必须有个上限：自动领取是在后台跑的，卡死的请求会把这个号的后续重试全堵住。
@@ -373,6 +376,8 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
    */
   const loadCredits = async (signal?: AbortSignal): Promise<CodeArtsAccountCredits[]> => {
     const ids = await store.ids()
+    // 记下「当前账号」（order 第一个）——modelMetrics 同步供给要靠它 peek 缓存。
+    currentCreditAccountId = ids[0]
     if (ids.length === 0) return []
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), CREDIT_TIMEOUT_MS)
@@ -826,6 +831,17 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     recentRequests: () => recentRequestShapes(),
     recentUsages: () => recentUsageShapes(),
     credits: signal => loadCredits(signal),
+    // 模型页的「已用 N 次」：从积分缓存 peek 当前账号的 modelMetrics（同步、不触发请求）。
+    // 冷缓存时给 undefined，等卡片别的链路把积分拉起来之后自然就有了。
+    modelMetrics: () => {
+      // store.ids() 是异步的，而这里是同步供给 —— 借 loadCredits 每次刷新顺手记下
+      // 的「当前账号 id」（order 第一个，与 store.current()/web-status 同源）。
+      // 没刷新过积分时拿不到，返回 undefined，模型页就不显示次数。
+      const id = currentCreditAccountId
+      if (id === undefined) return undefined
+      const state = credits.peek(id)
+      return state?.phase === 'ok' ? state.value.modelMetrics : undefined
+    },
     // 弹层上那个「刷新积分」要看见真数字，所以先清缓存再拉 —— 不然点了还是 60 秒前的旧值。
     refreshCredits: signal => {
       credits.invalidate()

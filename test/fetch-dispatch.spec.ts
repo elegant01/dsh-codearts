@@ -4,7 +4,9 @@ import type { AddressInfo } from 'node:net'
 import {
   chatStream,
   clearQueueStatus,
+  fetchModelMetrics,
   fetchQueueStatus,
+  fetchQueueWait,
   fetchWelfareCampaigns,
   signedGet,
   SNAP_HOST,
@@ -247,5 +249,51 @@ describe('neighbor gate refusal falls back to a direct connection', () => {
       upstream.server.closeAllConnections()
       await new Promise<void>(resolve => upstream.server.close(() => resolve()))
     }
+  })
+})
+
+describe('fetchQueueWait / fetchModelMetrics (26.12.200)', () => {
+  it('fetchQueueWait keeps only boolean values and rejects non-object bodies', async () => {
+    const calls = foreignFetch(() => json('{"claude-sonnet-4-5":true,"glm-4.6":false,"weird":1,"arr":[true]}'))
+    const table = await fetchQueueWait(credential)
+
+    expect(table).toEqual({ 'claude-sonnet-4-5': true, 'glm-4.6': false })
+    expect(calls[0]!.input).toBe(`${SNAP_HOST}/api/v1/queue/wait/query`)
+  })
+
+  it('fetchQueueWait returns undefined on garbage bodies and transport errors', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json('"just a string"')))
+    expect(await fetchQueueWait(credential)).toBeUndefined()
+
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      throw new Error('boom')
+    }))
+    expect(await fetchQueueWait(credential)).toBeUndefined()
+  })
+
+  it('fetchModelMetrics parses model_metrics entries and drops malformed rows', async () => {
+    const body = {
+      code: 0,
+      // 官方 26.12.200 抓包口径：model_metrics 在顶层（不在 data 里）。
+      model_metrics: [
+        { model_id: 'claude-sonnet-4-5', model_name: 'Claude Sonnet 4.5', invoke_count: 12, available: true },
+        { model_name: 'no id row' },
+        { model_id: 'glm-4.6', invoke_count: -3 },
+        { model_id: 'kimi-k2-thinking', invoke_count: 'not-a-number' },
+      ],
+    }
+    const calls = foreignFetch(() => json(JSON.stringify(body)))
+    const metrics = await fetchModelMetrics(credential)
+
+    expect(metrics).toHaveLength(3)
+    expect(metrics?.[0]).toEqual({ modelId: 'claude-sonnet-4-5', modelName: 'Claude Sonnet 4.5', invokeCount: 12, available: true })
+    expect(metrics?.[1]).toEqual({ modelId: 'glm-4.6', modelName: 'glm-4.6' })
+    expect(metrics?.[2]).toEqual({ modelId: 'kimi-k2-thinking', modelName: 'kimi-k2-thinking' })
+    expect(calls[0]!.input).toBe(`${SNAP_HOST}/snap-manager/v1/statistics/plugin/models`)
+  })
+
+  it('fetchModelMetrics returns undefined when model_metrics is missing', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json('{"code":0,"data":{}}')))
+    expect(await fetchModelMetrics(credential)).toBeUndefined()
   })
 })

@@ -57,6 +57,8 @@ export interface CodeArtsSettingsKey {
   benefitBlocked: string
   benefitBlockedHint: string
   modelImages: string
+  modelInvoked: string
+  modelBusyNow: string
   modelError: string
   testModel: string
   testingModel: string
@@ -338,6 +340,8 @@ export const zh: CodeArtsSettingsKey = {
   benefitBlocked: '福利今日不可用',
   benefitBlockedHint: '{n} 个福利模型今天被上游判定没有权益（活动领完或渠道未开），发出去会直接报 benefit not found。',
   modelImages: '识图',
+  modelInvoked: '已用 {n} 次',
+  modelBusyNow: '排队中',
   modelError: '异常',
   testModel: '测试',
   testingModel: '测试中…',
@@ -590,6 +594,8 @@ export const en: CodeArtsSettingsKey = {
   benefitBlocked: 'Benefit unavailable today',
   benefitBlockedHint: '{n} benefit model(s) were told they have no entitlement today (campaign exhausted or channel not opened); sending to them fails with benefit not found.',
   modelImages: 'Images',
+  modelInvoked: '{n} used',
+  modelBusyNow: 'Queued',
   modelError: 'Unavailable',
   testModel: 'Test',
   testingModel: 'Testing…',
