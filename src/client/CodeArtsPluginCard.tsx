@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { Button, Checkbox, Input, SegmentedTabs, StateDot, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Checkbox, Input, SegmentedTabs, StateDot, Switch, Tag, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SegmentedTab, StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   CodeArtsDoctorReport,
@@ -36,6 +36,8 @@ interface ModelChoice {
   ratio?: string
   /** 支持图片输入（挂「识图」Tag；纯文本模型缺省）。 */
   supportsImages?: boolean
+  /** 本周期累计调用次数（26.12.200 statistics/plugin/models）；没拉到时缺省不显示。 */
+  invokeCount?: number
   /** 上游今天判定该模型不可用的原因（挂「异常」Tag，悬浮显示）。 */
   error?: string
   /** 上游返回的上下文窗口；undefined 表示没返回（后端那个 32768 是兜底值，不能当真）。 */
@@ -329,11 +331,13 @@ function TabPanel({
   id,
   labelledBy,
   active,
+  className,
   children,
 }: {
   id: string
   labelledBy: string
   active: boolean
+  className?: string
   children: React.ReactNode
 }): React.ReactElement {
   return (
@@ -343,7 +347,7 @@ function TabPanel({
       aria-labelledby={labelledBy}
       hidden={!active}
       tabIndex={0}
-      className={styles.tabPanel}
+      className={[styles.tabPanel, className].filter(Boolean).join(' ')}
     >
       {children}
     </div>
@@ -386,153 +390,6 @@ function creditErrorText(message: string, t: Translate): string {
     default:
       return message
   }
-}
-
-/**
- * 账号卡片里的积分块。
- *
- * 积分并进账号页：视线从上到下就是「谁登录着 → 这个号还有多少积分 → 去签到」。
- * 拉不到时只把原因留在块里，别把上面的账号一起拖没。
- */
-function CreditBlock({
-  credits,
-  error,
-  t,
-  onClaim,
-  claimEnabled,
-  claiming,
-  claimResult,
-  justClaimed,
-}: {
-  credits?: CodeArtsCreditSnapshot
-  error?: string
-  t: CodeArtsPluginCardInjected['t']
-  onClaim: () => void
-  /** AK/SK 模式下每日签到不可用（需要 OAuth 登录态）。 */
-  claimEnabled: boolean
-  claiming: boolean
-  /** 上一次领取的结果文案；null 表示本次还没点过。 */
-  claimResult: string | null
-  /** 这一次刚领成：领完后 delivery 有几秒还回「可领」，这段时间靠它兜住按钮。 */
-  justClaimed: boolean
-}): React.ReactElement | null {
-  if (credits === undefined && error === undefined) return null
-  const c = credits?.credits
-  const claimedToday = justClaimed || credits?.welfare?.claimedToday === true
-  /** 上游当前每日签到活动给多少分；没有就退回不带数字的文案。 */
-  const claimAmount = credits?.welfare?.amount ?? 0
-  const expiring = c?.total.expiring ?? 0
-  const expiringRatio = c !== undefined && c.total.total > 0
-    ? Math.min(100, Math.max(0, (expiring / c.total.total) * 100))
-    : 0
-  const usedRatio = c !== undefined && c.total.total > 0
-    ? Math.min(100, Math.max(0, (c.total.used / c.total.total) * 100))
-    : 0
-  const usedLabel = c === undefined
-    ? ''
-    : t('creditsUsedOfTotal', { used: formatCredits(c.total.used), total: formatCredits(c.total.total) })
-  const updated = formatClock(c?.fetchedAt)
-  return (
-    <div className={styles.creditBlock}>
-      {c !== undefined ? (
-        <>
-          <div className={styles.balanceRow}>
-            <span className={styles.balance}>{formatCredits(c.total.remain)}</span>
-            <span className={styles.balanceUnit}>{t('creditsUnit')}</span>
-            <span className={styles.balanceMeta}>{t('creditsUsed', { used: formatCredits(c.total.used) })}</span>
-            {updated !== '' && <span className={styles.updated}>{t('creditsUpdated', { time: updated })}</span>}
-          </div>
-          <div className={styles.creditRows}>
-            <div className={styles.creditRow}>
-              <span>{t('creditsTotal', { total: formatCredits(c.total.total) })}</span>
-              {c.periodEnd !== undefined && <span>{t('creditsReset', { date: c.periodEnd })}</span>}
-            </div>
-            {c.total.total > 0 && (
-              <span
-                className={styles.usageBar}
-                role="progressbar"
-                aria-valuemin={0}
-                aria-valuemax={c.total.total}
-                aria-valuenow={Math.min(c.total.used, c.total.total)}
-                aria-label={usedLabel}
-                title={usedLabel}
-              >
-                <span className={styles.usageFill} style={{ width: `${usedRatio}%` }} />
-              </span>
-            )}
-            {expiring > 0 && (
-              <div className={styles.expiryRow}>
-                <div className={styles.creditRow}>
-                  <span className={styles.expiryLabel}>{t('creditsExpiringShort', { expiring: formatCredits(expiring) })}</span>
-                  {c.periodEnd !== undefined && <span>{t('creditsReset', { date: c.periodEnd })}</span>}
-                </div>
-                <span className={styles.bar}>
-                  <span className={styles.barFill} style={{ width: `${expiringRatio}%` }} />
-                </span>
-              </div>
-            )}
-            {credits?.tokens !== undefined && (
-              <div className={styles.creditRow}>
-                <span>
-                  {t('creditsTokensToday', {
-                    used: formatCredits(credits.tokens.dailyUsed),
-                    limit: formatCredits(credits.tokens.dailyLimit),
-                  })}
-                </span>
-                <span>{t('creditsTokensBalance', { balance: formatCredits(credits.tokens.balance) })}</span>
-              </div>
-            )}
-          </div>
-          <a
-            className={`${styles.link} ${styles.creditLink}`}
-            href={c.packageUrl ?? OFFICIAL_USAGE_URL}
-            target="_blank"
-            rel="noreferrer"
-          >
-            {t('creditsDetailLink')}
-          </a>
-          <a
-            className={`${styles.link} ${styles.creditLink} ${styles.creditBuyLink}`}
-            href={ADD_POINTS_URL}
-            target="_blank"
-            rel="noreferrer"
-          >
-            {t('creditsBuyPackLink')}
-          </a>
-        </>
-      ) : (
-        <p className={styles.creditHint}>
-          {t('creditsUnavailable', { message: creditErrorText(error ?? '', t) })}
-        </p>
-      )}
-      <div className={styles.creditFooter}>
-        <Button variant="outline" size="sm" disabled={!claimEnabled || claiming || claimedToday} onClick={onClaim}>
-          {claiming ? t('claimPending') : claimedToday ? t('claimButtonDone') : t('claimButton')}
-        </Button>
-        {c !== undefined && <Tag tone="quiet">{c.planName}</Tag>}
-        {c?.agentTeamTrial !== undefined && c.agentTeamTrial.trialDaysLeft !== null && (
-          <Tag tone={c.agentTeamTrial.enabled ? 'info' : 'quiet'}>
-            {t('creditsAgentTeamTrial', {
-              left: c.agentTeamTrial.trialDaysLeft,
-              total: c.agentTeamTrial.trialDays,
-            })}
-          </Tag>
-        )}
-      </div>
-      {/*
-        金额别写死：上游的每日签到活动会变（2026-11-13 实测已经是「每日签到领100积分」，
-        而文案还写着 1000 —— 那是另一条「推荐码上有礼」活动的数）。welfare.amount 就来自
-        同一次 delivery 请求，直接用；拉不到时才退回到不带数字的说法。
-      */}
-      <p className={styles.creditHint}>
-        {!claimEnabled
-          ? t('akskClaimHint')
-          : claimResult ?? (claimAmount > 0
-            ? t('claimHintAmount', { amount: formatCredits(claimAmount) })
-            : t('claimHint'))}
-      </p>
-    </div>
-  )
 }
 
 /** AK/SK 登录表单：本地保存 AK/SK，与 OAuth 账号共存、各自有启用开关。 */
@@ -1047,8 +904,8 @@ function UsageSection({
         <p className={styles.hint}>{t('usageEmpty')}</p>
       ) : (
         <>
-          <div className={styles.statGrid}>
-            <div className={styles.statCard}>
+          <p className={styles.statLine}>
+            <span className={styles.statItem}>
               <span className={styles.statLabel}>{t('usageStatTokens')}</span>
               <span className={styles.statValue}>{formatTokens(today.totalTokens)}</span>
               <span className={styles.statSub}>
@@ -1058,23 +915,23 @@ function UsageSection({
                   ? ` · ${t('usageStatThinking', { n: formatTokens(today.reasoningTokens ?? 0) })}`
                   : ''}
               </span>
-            </div>
-            <div className={styles.statCard}>
+            </span>
+            <span className={styles.statItem}>
               <span className={styles.statLabel}>{t('usageStatHit')}</span>
               <span className={styles.statValue}>{hit === undefined ? '—' : `${hit}%`}</span>
-            </div>
-            <div className={styles.statCard}>
+            </span>
+            <span className={styles.statItem}>
               <span className={styles.statLabel}>{t('usageStatRequests')}</span>
               <span className={styles.statValue}>{formatCount(today.requests)}</span>
-            </div>
-            <div className={styles.statCard}>
+            </span>
+            <span className={styles.statItem}>
               <span className={styles.statLabel}>{t('usageStatFailures')}</span>
               <span className={styles.statValue}>{failRate === undefined ? '—' : `${failRate}%`}</span>
               <span className={styles.statSub}>
                 {t('usageStatFailureCount', { n: formatCount(failures.total) })}
               </span>
-            </div>
-            <div className={styles.statCard}>
+            </span>
+            <span className={styles.statItem}>
               <span className={styles.statLabel}>{t('usageStatLatency')}</span>
               <span className={styles.statValue}>{latencyP95Label(latency)}</span>
               <span className={styles.statSub}>
@@ -1082,8 +939,8 @@ function UsageSection({
                   ? t('usageStatLatencyEmpty')
                   : t('usageStatLatencyDetail', { p50: formatCount(latency.p50), n: formatCount(latency.samples) })}
               </span>
-            </div>
-          </div>
+            </span>
+          </p>
 
           {(usage.recentDays ?? []).length > 0 && (
             <>
@@ -2140,6 +1997,7 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
         ) : signedIn ? (
           <>
             <SegmentedTabs
+              size="sm"
               className={styles.tabs}
               items={tabs}
               value={activeTab}
@@ -2153,24 +2011,21 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
               active={activeTab === 'accounts'}
             >
               <div className={styles.section}>
-                <div className={styles.sectionHead}>
-                  <span className={styles.sectionLabel}>{t('accountsTitle')}</span>
-                  <span className={styles.count}>{accounts.length}</span>
-                </div>
-
-                <div className={styles.accountToolbar}>
-                  <Button
-                    variant="outline"
-                    size="md"
-                    aria-expanded={manualOpen}
-                    disabled={busy}
-                    onClick={() => setManualOpen(open => !open)}
-                  >
-                    {t('akskToolbarAdd')}
-                  </Button>
-                  <Button variant="primary" size="md" disabled={busy || loginPending} onClick={() => void startOAuthLogin()}>
-                    {loginPending ? t('signingIn') : t('addAccount')}
-                  </Button>
+                <div className={`${styles.listHead} ${styles.listHeadEnd}`}>
+                  <span className={styles.listOps}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      aria-expanded={manualOpen}
+                      disabled={busy}
+                      onClick={() => setManualOpen(open => !open)}
+                    >
+                      {t('akskToolbarAdd')}
+                    </Button>
+                    <Button variant="primary" size="sm" disabled={busy || loginPending} onClick={() => void startOAuthLogin()}>
+                      {loginPending ? t('signingIn') : t('addAccount')}
+                    </Button>
+                  </span>
                 </div>
 
                 {status?.authMode === 'aksk' && status.aksk?.active === true && (
@@ -2219,24 +2074,29 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                   </div>
                 )}
 
-                <div className={styles.accountCard}>
-                  {/*
-                    账号卡按 auto-fit 排：面板够宽时一行两个，窄了自动回落一行一个。
-                    320px 是放下「头像 + 名字 + 开关 + 重新登录 + ⋯」的最小宽度。
-                  */}
-                  <div className={styles.accountGrid}>
-                  {accounts.map(account => {
+                {/* 每个账号卡片始终展示完整额度与操作信息。 */}
+                <div className={styles.accList}>
+                  {accounts.map((account, accountIndex) => {
                     const isAkskAccount = account.id === 'aksk'
                     const accountLine = accountMeta(account)
                     const credit = creditFor(account.id)
                     const accountCap = concurrencyCaps[account.id] ?? concurrencyDefault
+                    const snapshot = credit?.credits
+                    const c = snapshot?.credits
+                    const claimedToday = claimedIds[account.id] === true || snapshot?.welfare?.claimedToday === true
+                    const claimAmount = snapshot?.welfare?.amount ?? 0
+                    const expiring = c?.total.expiring ?? 0
+                    const usedRatio = c !== undefined && c.total.total > 0
+                      ? Math.min(100, Math.max(0, (c.total.used / c.total.total) * 100))
+                      : 0
+                    const updated = formatClock(c?.fetchedAt)
                     return (
-                      <div key={account.id} className={styles.accountEntry}>
-                        <div className={styles.accountRow}>
-                          <span className={styles.avatar} aria-hidden="true">
+                      <div key={account.id} className={styles.accItem}>
+                        <div className={styles.accLine}>
+                          <span className={styles.avatar} data-tone={accountIndex % 4} aria-hidden="true">
                             {Array.from(accountName(account))[0] ?? '*'}
                           </span>
-                          <div className={styles.accountInfo}>
+                          <div className={styles.accWho}>
                             <span className={styles.accountNameRow}>
                               <span className={styles.accountName}>{accountName(account)}</span>
                               {isAkskAccount && <Tag tone="success">{t('akskTag')}</Tag>}
@@ -2245,8 +2105,63 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                               {account.stale && <Tag>{t('accountNeedsSignIn')}</Tag>}
                               {!account.signable && <Tag>{t('accountNoKey')}</Tag>}
                             </span>
-                            {accountLine !== '' && <span className={styles.meta}>{accountLine}</span>}
-                            <span className={styles.meta}>
+                            {c !== undefined && (
+                              <span className={styles.accountTags}>
+                                {c !== undefined && <Tag tone="outline">{c.planName}</Tag>}
+                                {c?.agentTeamTrial !== undefined && c.agentTeamTrial.trialDaysLeft !== null && (
+                                  <Tag tone={c.agentTeamTrial.enabled ? 'info' : 'outline'}>
+                                    {t('creditsAgentTeamTrial', {
+                                      left: c.agentTeamTrial.trialDaysLeft,
+                                      total: c.agentTeamTrial.trialDays,
+                                    })}
+                                  </Tag>
+                                )}
+                              </span>
+                            )}
+                          </div>
+                          <span className={styles.accountToggle} title={t('accountEnabled')}>
+                            <Switch
+                              className={styles.accountSwitch}
+                              checked={!account.paused}
+                              disabled={busy || loginPending || flagBusy === account.id}
+                              label={`${accountName(account)} ${t('accountEnabled')}`}
+                              onChange={next => void setAccountFlag(account.id, { paused: !next })}
+                            />
+                          </span>
+                        </div>
+                        <div className={styles.accDetail}>
+                          <div className={styles.accDetailPad}>
+                          {credit !== undefined && (
+                            <div className={styles.quotaBlock}>
+                              <div className={styles.quotaRow}>
+                                <span className={styles.quotaMain}>
+                                  <strong className={styles.quotaValue}>
+                                    {c !== undefined ? formatCredits(c.total.remain) : '—'}
+                                  </strong>
+                                  {c !== undefined && (
+                                    <span className={styles.quotaLabel}>
+                                      {t('creditsTotal', { total: formatCredits(c.total.total) })}
+                                      {' · '}{t('creditsUsed', { used: formatCredits(c.total.used) })}
+                                    </span>
+                                  )}
+                                </span>
+                                {expiring > 0 && (
+                                  <span className={styles.expireBadge}>
+                                    {t('creditsExpiringLabel')} {formatCredits(expiring)}
+                                  </span>
+                                )}
+                              </div>
+                              {c !== undefined && <span className={styles.quotaProgress} aria-label={`${formatCredits(c.total.used)} / ${formatCredits(c.total.total)}`}>
+                                <span style={{ width: `${usedRatio}%` }} />
+                              </span>}
+                              <div className={styles.quotaMeta}>
+                                {c?.periodEnd !== undefined && <span>{t('creditsReset', { date: c.periodEnd })}</span>}
+                                {updated !== '' && <span>{t('creditsUpdated', { time: updated })}</span>}
+                              </div>
+                            </div>
+                          )}
+                          <div className={styles.kv}>
+                            <span>
                               {t('accountToday', {
                                 n: formatCount(status?.usage?.byAccountToday[account.id]?.requests ?? 0),
                                 failed: formatCount(status?.usage?.failuresByAccountToday?.[account.id] ?? 0),
@@ -2258,9 +2173,12 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                             */}
                             {concurrencyWritable && (
                               <span className={styles.accountConcurrencyInline}>
-                                <span className={styles.accountConcurrencyLabel} title={t('concurrencyHint')}>
+                                <span className={styles.accountConcurrencyLabel}>
                                   {t('concurrencyLabel')}
                                 </span>
+                                <Tooltip label={t('concurrencyHint')} side="top" portal maxWidth={280}>
+                                  <span className={styles.concurrencyTip} tabIndex={0}>?</span>
+                                </Tooltip>
                                 <span
                                   className={styles.concurrencyStepper}
                                   role="group"
@@ -2289,101 +2207,139 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                               </span>
                             )}
                           </div>
-                          <div className={styles.accountRowActions}>
-                            {/*
-                              启用 = 参与轮转。关掉就是暂停：凭证留着，不删号也不用
-                              重新登录 —— 以前这里是一个「暂停/恢复」按钮，状态要靠
-                              按钮文案反推；换成开关后，开着的就是能接活的号。
-                            */}
-                            {/*
-                              开关不再带可见文字（两列卡里省下的宽度留给「重新登录」）；
-                              含义靠悬浮提示和开关标签给出，暂停的号本身还有「已暂停」Tag。
-                            */}
-                            <span className={styles.accountToggle} title={t('accountEnabled')}>
-                              <Switch
-                                checked={!account.paused}
-                                disabled={busy || loginPending || flagBusy === account.id}
-                                label={`${accountName(account)} ${t('accountEnabled')}`}
-                                onChange={next => void setAccountFlag(account.id, { paused: !next })}
-                              />
-                            </span>
-                            {/*
-                              「重新登录」把新凭证写回这一条：以前只有删除，凭证一过期
-                              就只能删掉再加回来，顺序和备注全丢。
-                            */}
-                            {!isAkskAccount && (
-                              <Button
-                                variant={account.stale ? 'primary' : 'outline'}
-                                size="sm"
-                                disabled={busy || loginPending}
-                                onClick={() => void startOAuthLogin(account.id)}
-                              >
-                                {reloginId === account.id && loginPending
-                                  ? t('reloginPending')
-                                  : t('accountRelogin')}
-                              </Button>
-                            )}
-                            {/*
-                              置顶/删除是低频动作，删除还不可逆 —— 收进行尾菜单，
-                              免得四个控件挤在名字右边、窄列时换行把信息挤扁。
-                            */}
-                            <span className={styles.accountMenuAnchor} data-account-menu>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                aria-expanded={accountMenuFor === account.id}
-                                aria-label={t('accountMore')}
-                                disabled={busy || loginPending || flagBusy === account.id}
-                                onClick={() => setAccountMenuFor(current => (current === account.id ? null : account.id))}
-                              >
-                                ⋯
-                              </Button>
-                              {accountMenuFor === account.id && (
-                                <div className={styles.accountMenu} role="menu">
-                                  <button
-                                    type="button"
-                                    role="menuitem"
-                                    className={styles.accountMenuItem}
-                                    onClick={() => {
-                                      setAccountMenuFor(null)
-                                      void setAccountFlag(account.id, { pinned: !account.pinned })
-                                    }}
-                                  >
-                                    {account.pinned ? t('accountUnpin') : t('accountPin')}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    role="menuitem"
-                                    className={`${styles.accountMenuItem} ${styles.danger}`}
-                                    onClick={() => {
-                                      setAccountMenuFor(null)
-                                      void removeAccount(account.id)
-                                    }}
-                                  >
-                                    {t('accountRemove')}
-                                  </button>
-                                </div>
+                          <div className={styles.divider} />
+                          {credit !== undefined && (
+                            <>
+                              {c === undefined && (
+                                <p className={styles.creditHint}>
+                                  {t('creditsUnavailable', { message: creditErrorText(credit.creditsError ?? '', t) })}
+                                </p>
                               )}
-                            </span>
+                              <div className={styles.detailFoot}>
+                                {(() => {
+                                  const claimEnabled = account.source === 'oauth' && !account.paused
+                                    && (status?.authMode === 'oauth' || status?.authMode === 'mixed')
+                                  return (
+                                <Button
+                                  className={styles.accountActionButton}
+                                  variant="primary"
+                                  size="sm"
+                                  disabled={!claimEnabled || claimingId === account.id || claimingId === CLAIM_ALL || claimedToday}
+                                  onClick={() => void claim(account.id)}
+                                >
+                                  {claimingId === account.id || claimingId === CLAIM_ALL
+                                    ? t('claimPending')
+                                    : claimedToday
+                                      ? t('claimButtonDone')
+                                      : t('claimButton')}
+                                </Button>
+                                  )
+                                })()}
+                                <span className={styles.detailActions}>
+                                {/*
+                                  「重新登录」把新凭证写回这一条：以前只有删除，凭证一过期
+                                  就只能删掉再加回来，顺序和备注全丢。
+                                */}
+                                {!isAkskAccount && (
+                                <Button
+                                  className={styles.accountActionButton}
+                                  variant={account.stale ? 'primary' : 'outline'}
+                                  size="sm"
+                                  disabled={busy || loginPending}
+                                  onClick={() => void startOAuthLogin(account.id)}
+                                >
+                                  {reloginId === account.id && loginPending
+                                    ? t('reloginPending')
+                                    : t('accountRelogin')}
+                                </Button>
+                                )}
+                                {/*
+                                  置顶/删除是低频动作，删除还不可逆 —— 收进行尾菜单，
+                                  免得四个控件挤在名字右边、窄列时换行把信息挤扁。
+                                */}
+                                <span className={styles.accountMenuAnchor} data-account-menu>
+                                  <Button
+                                    className={styles.accountActionButton}
+                                    variant="outline"
+                                    size="sm"
+                                    aria-expanded={accountMenuFor === account.id}
+                                    aria-label={t('accountMore')}
+                                    disabled={busy || loginPending || flagBusy === account.id}
+                                    onClick={() => setAccountMenuFor(current => (current === account.id ? null : account.id))}
+                                  >
+                                    ⋯
+                                  </Button>
+                                  {accountMenuFor === account.id && (
+                                    <div className={styles.accountMenu} role="menu">
+                                      <a
+                                        role="menuitem"
+                                        className={styles.accountMenuItem}
+                                        href={c?.packageUrl ?? OFFICIAL_USAGE_URL}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        onClick={() => setTimeout(() => setAccountMenuFor(null), 0)}
+                                      >
+                                        {t('creditsDetailLink')}
+                                      </a>
+                                      <a
+                                        role="menuitem"
+                                        className={styles.accountMenuItem}
+                                        href={ADD_POINTS_URL}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        onClick={() => setTimeout(() => setAccountMenuFor(null), 0)}
+                                      >
+                                        {t('creditsBuyPackLink')}
+                                      </a>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className={styles.accountMenuItem}
+                                        onClick={() => {
+                                          setAccountMenuFor(null)
+                                          void setAccountFlag(account.id, { pinned: !account.pinned })
+                                        }}
+                                      >
+                                        {account.pinned ? t('accountUnpin') : t('accountPin')}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className={`${styles.accountMenuItem} ${styles.danger}`}
+                                        onClick={() => {
+                                          setAccountMenuFor(null)
+                                          void removeAccount(account.id)
+                                        }}
+                                      >
+                                        {t('accountRemove')}
+                                      </button>
+                                    </div>
+                                  )}
+                                </span>
+                                </span>
+                              </div>
+                              {/*
+                                金额别写死：上游的每日签到活动会变（2026-11-13 实测已经是「每日签到领100积分」，
+                                而文案还写着 1000 —— 那是另一条「推荐码上有礼」活动的数）。welfare.amount 就来自
+                                同一次 delivery 请求，直接用；拉不到时才退回到不带数字的说法。
+                              */}
+                              {accountLine !== '' && <span className={styles.accountLineMeta}>{accountLine}</span>}
+                              <p className={styles.creditHint}>
+                                {account.source === 'oauth' && !account.paused
+                                  && (status?.authMode === 'oauth' || status?.authMode === 'mixed')
+                                  ? claimResults[account.id] ?? (claimAmount > 0
+                                    ? t('claimHintAmount', { amount: formatCredits(claimAmount) })
+                                    : t('claimHint'))
+                                  : t('akskClaimHint')}
+                              </p>
+                            </>
+                          )}
                           </div>
                         </div>
-                        {credit !== undefined && (
-                          <CreditBlock
-                            credits={credit.credits}
-                            error={credit.creditsError}
-                            t={t}
-                            onClaim={() => void claim(account.id)}
-                            claimEnabled={account.source === 'oauth' && !account.paused
-                              && (status?.authMode === 'oauth' || status?.authMode === 'mixed')}
-                            claiming={claimingId === account.id || claimingId === CLAIM_ALL}
-                            claimResult={claimResults[account.id] ?? null}
-                            justClaimed={claimedIds[account.id] === true}
-                          />
-                        )}
                       </div>
                     )
                   })}
-                  </div>
+                </div>
                   {accounts.length > 1 && (
                     <div className={styles.claimAllRow}>
                       <Button
@@ -2396,20 +2352,9 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                       </Button>
                     </div>
                   )}
-                  {accounts.length > 1 && <p className={styles.accountHint}>{t('accountsRotateHint')}</p>}
-                  {/*
-                    并发上限按账号独立（issue #16）：调节器在每张账号卡里（见上面那个
-                    「并发 −/+」行），这里只说明口径。宿主没重启（没有路由）时不显示。
-                  */}
-                  {concurrencyWritable && accounts.length > 0 && (
-                    <p className={styles.accountHint}>{t('concurrencyShortHint')}</p>
-                  )}
                   {concurrencyError !== null && <p className={styles.error}>{concurrencyError}</p>}
-                </div>
 
-                {/* 整页级破坏性动作：把影响范围写在按钮左边，别让按钮孤零零挂在底部。 */}
                 <div className={styles.accountClear}>
-                  <span className={styles.accountClearHint}>{t('clearTokenHint')}</span>
                   <Button variant="outline" size="sm" className={styles.danger} disabled={busy} onClick={() => void clearToken()}>
                     {t('clearToken')}
                   </Button>
@@ -2424,22 +2369,51 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
             >
               {selection ? (
                 <div className={styles.section}>
-                  <div className={styles.sectionHead}>
-                    <span className={styles.sectionLabel}>{t('modelsTitle')}</span>
-                    <span className={styles.count}>{t('selectedCount', { n: draft.length, total: all })}</span>
-                    <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void refreshCatalog()}>
-                      {refreshing ? t('refreshing') : t('refreshModels')}
-                    </Button>
+                  {/*
+                    工具行上移：刷新/全选/保存以前散在顶部和列表最底部，
+                    勾完一堆还得滚到底找保存 —— 全部收进列表头右侧。
+                  */}
+                  <div className={styles.listHead}>
+                    <span className={styles.listTitle}>{t('modelsTitle')} · {t('selectedCount', { n: draft.length, total: all })}</span>
+                    <span className={styles.listOps}>
+                      <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void refreshCatalog()}>
+                        {refreshing ? t('refreshing') : t('refreshModels')}
+                      </Button>
+                      {selection.writable && (
+                        <>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={draft.length === all}
+                            onClick={() => {
+                              setSavedModels(false)
+                              setModelError(null)
+                              setDraft(selection.choices.map(c => c.id))
+                            }}
+                          >
+                            {t('selectAll')}
+                          </Button>
+                          <Button variant="primary" size="sm" disabled={!dirty || savingModels} onClick={() => void saveModels()}>
+                            {savingModels ? t('saving') : savedModels && !dirty ? t('saved') : t('saveModels')}
+                          </Button>
+                        </>
+                      )}
+                    </span>
                   </div>
                   <p className={styles.hint}>
                     {selection.restricted ? t('optionalModelsHint') : t('optionalModelsAllHint')}
                   </p>
                   {blockedCount > 0 && <p className={styles.hint}>{t('benefitBlockedHint', { n: blockedCount })}</p>}
-                  <div className={styles.choices}>
+                  <div className={styles.modelChoices}>
                     {(selection.choices ?? []).map(choice => {
                       const result = testResults[choice.id]
                       return (
-                        <div key={choice.id} className={styles.choiceRow}>
+                        <div
+                          key={choice.id}
+                          className={[
+                            styles.choiceRow,
+                            windowOpenFor === choice.id ? styles.choiceRowOpen : '',
+                          ].filter(Boolean).join(' ')}>
                           <Checkbox
                             className={`${styles.check} ${styles.modelCheck}`}
                             checked={draft.includes(choice.id)}
@@ -2489,8 +2463,15 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                               })}
                               <span className={styles.windowCaret} aria-hidden="true">▾</span>
                             </button>
-                            {windowOpenFor === choice.id && (
-                              <div className={styles.windowPopover} role="dialog" aria-label={t('modelWindowLabel', { model: modelName(choice) })}>
+                            <div
+                              className={styles.windowPopover}
+                              role="group"
+                              aria-label={t('modelWindowLabel', { model: modelName(choice) })}
+                              aria-hidden={windowOpenFor !== choice.id}
+                              inert={windowOpenFor !== choice.id}
+                            >
+                              <div className={styles.windowPopoverInner}>
+                              <div className={styles.windowPopoverBody}>
                                 <div className={styles.windowPopoverHead}>
                                   <span>{t('modelWindowHeading')}</span>
                                   <span className={styles.windowPopoverValue}>{windowValueText(choice) || '—'}</span>
@@ -2498,6 +2479,7 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                                 <input
                                   type="range"
                                   className={styles.windowRange}
+                                  style={{ '--range-fill': `${(windowStopIndex(windowNumberValue(choice)) / (WINDOW_STOPS.length - 1)) * 100}%` } as React.CSSProperties}
                                   min={0}
                                   max={WINDOW_STOPS.length - 1}
                                   step={1}
@@ -2520,7 +2502,6 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                                     min={1}
                                     step={1024}
                                     inputMode="numeric"
-                                    autoFocus
                                     placeholder={t('modelWindowFollow')}
                                     aria-label={t('modelWindowLabel', { model: modelName(choice) })}
                                     disabled={!selection.writable || windowSaving === choice.id}
@@ -2550,6 +2531,7 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                                   <input
                                     type="range"
                                     className={styles.windowRange}
+                                    style={{ '--range-fill': `${(outputStopIndex(outputNumberValue(choice)) / (OUTPUT_STOPS.length - 1)) * 100}%` } as React.CSSProperties}
                                     min={0}
                                     max={OUTPUT_STOPS.length - 1}
                                     step={1}
@@ -2590,13 +2572,17 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                                   </p>
                                 </div>
                               </div>
-                            )}
+                              </div>
+                            </div>
                           </span>
                           {/*
                             行尾信息簇：语义 Tag 在前；倍率/识图合成一段文字（少两个胶囊，
                             不是每条都得扫一遍色块），窄列时整簇换到下一行。
                           */}
                           <span className={styles.choiceTail}>
+                            {status?.modelBusy?.[choice.id] === true && (
+                              <Tag tone="warning">{t('modelBusyNow')}</Tag>
+                            )}
                             {choice.benefit === true && (
                               <Tag tone={choice.blocked === true ? 'warning' : 'success'}>
                                 {choice.blocked === true ? t('benefitBlocked') : t('benefit')}
@@ -2607,9 +2593,17 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                                 <Tag tone="warning">{t('modelError')}</Tag>
                               </span>
                             )}
-                            {(choice.ratio !== undefined || choice.supportsImages === true) && (
+                            {(choice.ratio !== undefined ||
+                              choice.supportsImages === true ||
+                              choice.invokeCount !== undefined) && (
                               <span className={styles.modelMeta}>
-                                {[choice.ratio, choice.supportsImages === true ? t('modelImages') : undefined]
+                                {[
+                                  choice.ratio,
+                                  choice.supportsImages === true ? t('modelImages') : undefined,
+                                  choice.invokeCount !== undefined
+                                    ? t('modelInvoked', { n: choice.invokeCount })
+                                    : undefined,
+                                ]
                                   .filter(Boolean)
                                   .join(' · ')}
                               </span>
@@ -2634,25 +2628,6 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                       )
                     })}
                   </div>
-                  {selection.writable && (
-                    <div className={styles.actions}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={draft.length === all}
-                        onClick={() => {
-                          setSavedModels(false)
-                          setModelError(null)
-                          setDraft(selection.choices.map(c => c.id))
-                        }}
-                      >
-                        {t('selectAll')}
-                      </Button>
-                      <Button variant="primary" size="sm" disabled={!dirty || savingModels} onClick={() => void saveModels()}>
-                        {savingModels ? t('saving') : savedModels && !dirty ? t('saved') : t('saveModels')}
-                      </Button>
-                    </div>
-                  )}
                   {modelError !== null && <p className={styles.error}>{modelError}</p>}
                   {windowError !== null && <p className={styles.error}>{windowError}</p>}
                 </div>
@@ -2675,6 +2650,7 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
               id={panelId('display')}
               labelledBy={tabId('display')}
               active={activeTab === 'display'}
+              className={styles.displaySections}
             >
               {/*
                 这一页混着两类开关：只改界面的（底部两行、入口图标）和会动后台的
@@ -2791,6 +2767,14 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                     />
                   </div>
                 </div>
+                {status?.lastAutoClaim !== undefined && (
+                  <p className={styles.hint}>
+                    {t('displayAutoClaimLast', {
+                      time: formatStored(status.lastAutoClaim.at),
+                      result: claimText(status.lastAutoClaim, t),
+                    })}
+                  </p>
+                )}
               </div>
 
               {/*

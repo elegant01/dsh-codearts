@@ -57,6 +57,8 @@ export interface CodeArtsSettingsKey {
   benefitBlocked: string
   benefitBlockedHint: string
   modelImages: string
+  modelInvoked: string
+  modelBusyNow: string
   modelError: string
   testModel: string
   testingModel: string
@@ -203,6 +205,7 @@ export interface CodeArtsSettingsKey {
   creditsUsedOfTotal: string
   creditsTotal: string
   creditsExpiringShort: string
+  creditsExpiringLabel: string
   creditsUpdated: string
   creditsReset: string
   creditsDetailLink: string
@@ -257,6 +260,7 @@ export interface CodeArtsSettingsKey {
   displayAutoClaimTitle: string
   displayAutoClaimHint: string
   displayAutoClaimToggle: string
+  displayAutoClaimLast: string
   displayQueueWaitTitle: string
   displayQueueWaitHint: string
   displayQueueWaitToggle: string
@@ -354,6 +358,8 @@ export const zh: CodeArtsSettingsKey = {
   benefitBlocked: '福利今日不可用',
   benefitBlockedHint: '{n} 个福利模型今天被上游判定没有权益（活动领完或渠道未开），发出去会直接报 benefit not found。',
   modelImages: '识图',
+  modelInvoked: '已用 {n} 次',
+  modelBusyNow: '排队中',
   modelError: '异常',
   testModel: '测试',
   testingModel: '测试中…',
@@ -481,6 +487,7 @@ export const zh: CodeArtsSettingsKey = {
   creditsUsedOfTotal: '已用 {used} / {total}',
   creditsTotal: '总额度 {total}',
   creditsExpiringShort: '即将到期 {expiring}',
+  creditsExpiringLabel: '即将到期',
   creditsUpdated: '{time} 更新',
   creditsReset: '额度重置 {date}',
   creditsDetailLink: '查看积分明细 →',
@@ -526,8 +533,9 @@ export const zh: CodeArtsSettingsKey = {
   displayGroupUi: '界面显示',
   displayGroupBehavior: '后台行为',
   displayAutoClaimTitle: '每日签到积分',
-  displayAutoClaimHint: '打开后，DSH 启动约 30 秒会自动把每个已登录账号的每日签到积分领一遍；没领到会隔 30 分钟再试，最多 3 次。上游按天去重，重复领取不会出错。领取结果可以点开积分条查看。注意：这个功能只在 DSH 运行时生效，关掉 DSH 后不会替你领。',
+  displayAutoClaimHint: '打开后，DSH 启动约 30 秒会自动把每个已登录账号的每日签到积分领一遍；之后每跨过本机零点会自动再领一轮（宿主常驻不重启也会领）。没领到会隔 30 分钟再试，最多 3 次。上游按天去重，重复领取不会出错。最近一次自动领取的结果会显示在下面。注意：这个功能只在 DSH 运行时生效，关掉 DSH 后不会替你领。',
   displayAutoClaimToggle: '自动领取每日签到积分（默认关闭）',
+  displayAutoClaimLast: '上次自动领取：{time} · {result}',
   displayQueueWaitTitle: '排队等待',
   displayQueueWaitHint: '上游在高峰期会回「当前请求量较大，您排在第 N 位」。打开这一项后，插件不再直接报错，而是提前打开回复流、每 20 秒发一个空帧保住连接，一直轮询到轮到再继续（最长 15 分钟）。代价：等待期间界面上已经开始「回复」，而且这一条请求会一直占着；想立刻做别的事可以点「停止生成」。默认关闭，因为这是让你自己决定要不要等。',
   displayQueueWaitToggle: '排队时一直等到轮到（最长 15 分钟，默认关闭）',
@@ -559,8 +567,8 @@ export const zh: CodeArtsSettingsKey = {
   claimButtonDone: '今日已领',
   claimPending: '领取中…',
   claimAll: '全部账号领取',
-  claimHint: '每天可领一次签到积分，走官方福利中心接口（与客户端里那个「每日签到」同一件事）。',
-  claimHintAmount: '每天领一次 {amount} 积分，走官方福利中心接口（与客户端里那个「每日签到」同一件事）。',
+  claimHint: '每天可领一次签到积分。',
+  claimHintAmount: '每天领一次 {amount} 积分。',
   claimDone: '已领取 {amount} 积分',
   claimAlready: '今日已领，明天再来',
   claimUnavailable: '这个账号当前没有可领的签到活动',
@@ -621,6 +629,8 @@ export const en: CodeArtsSettingsKey = {
   benefitBlocked: 'Benefit unavailable today',
   benefitBlockedHint: '{n} benefit model(s) were told they have no entitlement today (campaign exhausted or channel not opened); sending to them fails with benefit not found.',
   modelImages: 'Images',
+  modelInvoked: '{n} used',
+  modelBusyNow: 'Queued',
   modelError: 'Unavailable',
   testModel: 'Test',
   testingModel: 'Testing…',
@@ -748,6 +758,7 @@ export const en: CodeArtsSettingsKey = {
   creditsUsedOfTotal: '{used} of {total} used',
   creditsTotal: '{total} total',
   creditsExpiringShort: '{expiring} expiring',
+  creditsExpiringLabel: 'Expiring',
   creditsUpdated: 'updated {time}',
   creditsReset: 'Quota resets {date}',
   creditsDetailLink: 'View credit details →',
@@ -793,8 +804,9 @@ export const en: CodeArtsSettingsKey = {
   displayGroupUi: 'Interface',
   displayGroupBehavior: 'Background tasks',
   displayAutoClaimTitle: 'Daily sign-in credits',
-  displayAutoClaimHint: 'When on, about 30 seconds after DSH starts the plugin claims the daily sign-in credits for every signed-in account; if nothing was claimed it retries after 30 minutes, up to 3 times. Upstream deduplicates by day, so claiming twice is harmless. Open the credits bar to see the result. Note: this only runs while DSH is running — it cannot claim for you once DSH is closed.',
+  displayAutoClaimHint: 'When on, about 30 seconds after DSH starts the plugin claims the daily sign-in credits for every signed-in account, and claims again after each local midnight (even if DSH never restarts); if nothing was claimed it retries after 30 minutes, up to 3 times. Upstream deduplicates by day, so claiming twice is harmless. The latest auto-claim result is shown below. Note: this only runs while DSH is running — it cannot claim for you once DSH is closed.',
   displayAutoClaimToggle: 'Claim daily sign-in credits automatically (off by default)',
+  displayAutoClaimLast: 'Last auto-claim: {time} · {result}',
   displayQueueWaitTitle: 'Queue waiting',
   displayQueueWaitHint: 'At peak times upstream answers "the request volume is high, you are #N in the queue". With this on, the plugin stops failing immediately: it opens the reply stream early and sends an empty frame every 20 seconds to keep the connection alive, polling until your turn (up to 15 minutes). The trade-off: the UI already looks like an answer in progress, and the request stays occupied — press "Stop generating" if you need to do something else. Off by default, because whether to wait is your call.',
   displayQueueWaitToggle: 'Wait for your turn when queued (up to 15 minutes, off by default)',
@@ -826,8 +838,8 @@ export const en: CodeArtsSettingsKey = {
   claimButtonDone: 'Claimed today',
   claimPending: 'Claiming…',
   claimAll: 'Claim for all accounts',
-  claimHint: 'Claim your check-in credits once a day through CodeArts’ welfare centre — the same check-in the official client does.',
-  claimHintAmount: 'Claim {amount} credits once a day through CodeArts’ welfare centre — the same check-in the official client does.',
+  claimHint: 'Claim your check-in credits once a day.',
+  claimHintAmount: 'Claim {amount} credits once a day.',
   claimDone: 'Claimed {amount} credits',
   claimAlready: 'Already claimed today — come back tomorrow',
   claimUnavailable: 'No check-in campaign available for this account',

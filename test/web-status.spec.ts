@@ -722,6 +722,14 @@ describe('GET /api/codearts/status', () => {
     // 没接 keeper 的注入方（老宿主）字段整个缺席，卡片就不画那一段。
     expect((await call(routes.get(CODEARTS_STATUS_PATH)!, GET, CODEARTS_STATUS_PATH)).body?.keeper).toBeUndefined()
   })
+  // 自动领取留痕：卡片要靠 /status 显示「上次自动领取是几点、领到没有」。
+  it('carries the latest auto-claim record when the injector provides it', async () => {
+    const last = { day: '2026-12-17', at: 1_700_000_000_000, claimed: true, state: 'claimed' as const, amount: 200, message: 'ok' }
+    const scoped = mountRoutes({ store, models: () => [], lastAutoClaim: () => last })
+    const res = await call(scoped.get(CODEARTS_STATUS_PATH)!, GET, CODEARTS_STATUS_PATH)
+    expect(res.body?.lastAutoClaim).toEqual(last)
+    expect((await call(routes.get(CODEARTS_STATUS_PATH)!, GET, CODEARTS_STATUS_PATH)).body?.lastAutoClaim).toBeUndefined()
+  })
   it('takes the force path through refreshCredits instead of the cached loader', async () => {
     const cached = vi.fn(async () => [])
     const forced = vi.fn(async () => [])
