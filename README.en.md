@@ -25,10 +25,11 @@ Brings Huawei Cloud CodeArts into DeepSeek Harness (DSH), so the models CodeArts
   first negotiate a P-256 session key (`/api/v1/security/key-exchange`), then encrypt the
   request body and decrypt the response stream with SM4-GCM. Negotiation or encryption
   failures fall back to signed plaintext, so the feature is purely additive.
-- **Aligned with opencode-codearts v1.2.5 / CLI 26.12.5**: the risk-control headers now
-  use the CLI 26.12.5 version; upstream `ModelArts.81101/81114` model rate limits are
+- **Aligned with opencode-codearts v1.3.5 / CLI 26.12.8.5**: the risk-control headers now
+  use the CLI 26.12.8.5 version; upstream `ModelArts.81101/81114` model rate limits are
   normalized to a retryable 429 `codearts_upstream_rate_limit` with `Retry-After`; raw
-  model metadata such as `model_mode` is preserved.
+  model metadata such as `model_mode` is preserved; `glm-5.4` is added to the parameter
+  table and display-name mapping.
 - **Automatic renewal**: the credential is renewed before it expires. If renewal fails the
   card tells you to sign in again instead of silently using a dead credential.
 - **Multiple accounts with rotation**: store more than one account (sign in again from the
@@ -62,19 +63,22 @@ Brings Huawei Cloud CodeArts into DeepSeek Harness (DSH), so the models CodeArts
 
 ## Measured model parameters (from the reference project)
 
-Aligned with `opencode-codearts v1.2.5` (measured 2026-12-13; catalogue `context` / `output` are product values, not upstream hard limits):
+Aligned with `opencode-codearts v1.3.5` (updated 2026-12-27; baseline measurements 2026-12-13; catalogue `context` / `output` are product values, not upstream hard limits).
 
-| Request id | Real input limit | Output | Note |
-| --- | ---: | ---: | --- |
-| `GLM-5.2` | 307,200 | 131,072* | upstream id `glm-5.2` |
-| `openpangu-2.1-pro` | 512,000 | 70,000 measured | catalogue 65,535 is proxy-side |
-| `glm-5.3` | 1,044,480 | 131,072* | |
-| `glm-5.3-flash` | ~1,048,576 | 131,072* | image input |
-| `glm-5.2-sft-harmony` | 196,608 | 131,072* | upstream id `glm-5.2-harmony` |
-| `deepseek-v4.1-flash-1017` | 1,048,576 | 131,072* | image input |
-| `kimi-k3` | 1,048,576 | 131,072* | image input |
-| `kimi-k3.1-pro` | 1,048,576 | 131,072* | image input |
-| `speed` | 1,048,576 | 131,072* | measured routing to `deepseek-v4.1-flash-1017` |
+ModelScope cards verified against the actual `/v1/model/builtin` `model_id`:
+
+| Request id | ModelScope card | Real input limit | Output | Note |
+| --- | --- | ---: | ---: | --- |
+| `GLM-5.2` | [ZhipuAI/GLM-5.2](https://modelscope.cn/models/ZhipuAI/GLM-5.2) | 307,200 | 131,072* | upstream id `glm-5.2` |
+| `openpangu-2.1-pro` | no public card | 512,000 | 70,000 measured | catalogue 65,535 is proxy-side |
+| `glm-5.3` | [ZhipuAI/GLM-5.3](https://modelscope.cn/models/ZhipuAI/GLM-5.3) | 1,044,480 | 131,072* | |
+| `glm-5.4` | [ZhipuAI/GLM-5.4](https://modelscope.cn/models/ZhipuAI/GLM-5.4) | 1,048,576 (catalogue) | 65,536 | new model (`model_mode: ultimate`, image input) |
+| `glm-5.3-flash` | [ZhipuAI/GLM-5.3-Flash](https://modelscope.cn/models/ZhipuAI/GLM-5.3-Flash) | ~1,048,576 | 131,072* | image input |
+| `glm-5.2-sft-harmony` | no public card | 196,608 | 131,072* | upstream id `glm-5.2-harmony` |
+| `deepseek-v4.1-flash-1017` | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) | 1,048,576 | 131,072* | image input |
+| `kimi-k3` | [moonshotai/Kimi-K3](https://modelscope.cn/models/moonshotai/Kimi-K3) | 1,048,576 | 131,072* | image input |
+| `kimi-k3.1-pro` | [moonshotai/Kimi-K3.1-Pro](https://modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) | 1,048,576 | 131,072* | image input |
+| `speed` | no standalone card | 1,048,576 | 131,072* | measured routing to `deepseek-v4.1-flash-1017` |
 
 \* The upstream accepts `max_tokens=131072`; this plugin still caps to the catalogue output limit (65,536 / 65,535) to avoid `InferHub.001001005.400`.
 

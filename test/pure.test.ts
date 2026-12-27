@@ -36,6 +36,7 @@ describe('canonicalModel', () => {
   it('is case-insensitive on the key but preserves the mapped casing', () => {
     expect(canonicalModel('GLM-5.2')).toBe('GLM-5.2')
     expect(canonicalModel('glm-5.1')).toBe('GLM-5.1')
+    expect(canonicalModel('glm-5.4')).toBe('GLM-5.4')
   })
 
   it('passes unknown ids through untouched (route errors surface upstream)', () => {

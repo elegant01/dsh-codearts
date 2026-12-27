@@ -113,6 +113,7 @@ const STATIC_MODEL_MAP: Record<string, string> = {
   'deepseek-v4-flash': 'deepseek-v4-flash-0731',
   'deepseek-v4-pro': 'deepseek-v4-pro-0813',
   'glm-5.3-flash': 'glm-5.3-flash',
+  'glm-5.4': 'GLM-5.4',
 }
 
 export function canonicalModel(id: string): string {
@@ -130,14 +131,14 @@ function randomTraceId(): string {
 }
 
 /**
- * CodeArts CLI 26.12.5 risk-control / tracing headers.
+ * CodeArts CLI 26.12.8.5 risk-control / tracing headers.
  *
  * These are the exact headers the official CLI attaches to chat requests. They
  * are signed in plaintext mode and attached after signing in encrypted mode,
  * matching the CLI (see `transport-security.ts`).
  */
 const CODEARTS_CLIENT_TYPE = 'CLI'
-const CODEARTS_CLIENT_VERSION = '26.12.5'
+const CODEARTS_CLIENT_VERSION = '26.12.8.5'
 const CODEARTS_CLIENT_FUNCTION = 'agent-tui'
 const CODEARTS_ORIGIN_URL = 'https://github.com/elegant01/dsh-codearts'
 const MESSAGE_END = '<|message_end|>'

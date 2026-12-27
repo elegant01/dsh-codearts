@@ -10,7 +10,7 @@
 - **AK/SK 登录（界面输入）**：在卡片里填写华为云 AK/SK（可选临时 Security Token 与备注），本地 0600 落盘；**与 OAuth 账号共存**，两者各自有启用开关。OAuth 账号关闭后 AK/SK 自动参与轮转，两个都开启时则一起使用。不读取环境变量或 shell profile。
 - **Anthropic Messages 协议兼容**：内部 loopback shim 同时提供 `POST /anthropic/v1/messages`（流式/非流式），pi-ai adapter 默认走 `anthropic-messages`（配置 `apiProtocol` 可回退 `openai-completions`）；thinking/tool_choice、视觉回落（`visionModel`）、未知模型映射（`anthropicModel`）等协议细节对齐 `opencode-codearts` 的实测行为。
 - **SM4-GCM 传输加密（可选，默认关闭）**：卡片「显示」页新增开关，OpenAI 与 Anthropic 两条协议共用。打开后聊天请求先协商 P-256 会话密钥（`/api/v1/security/key-exchange`），请求体与响应流用 SM4-GCM 加解密；协商/加密失败自动回退签名明文，不影响可用性。
-- **参考项目对齐（opencode-codearts v1.2.5 / CLI 26.12.5）**：风控追踪头版本同步为 CLI 26.12.5；`ModelArts.81101/81114` 模型级限流归一化为可重试的 429 `codearts_upstream_rate_limit`（带 `Retry-After`）；模型原始记录中的 `model_mode` 等字段继续原样保留。
+- **参考项目对齐（opencode-codearts v1.3.5 / CLI 26.12.8.5）**：风控追踪头版本同步为 CLI 26.12.8.5；`ModelArts.81101/81114` 模型级限流归一化为可重试的 429 `codearts_upstream_rate_limit`（带 `Retry-After`）；模型原始记录中的 `model_mode` 等字段继续原样保留；新增 `glm-5.4` 参数表与显示名映射。
 - **自动续期**：凭证过期前自动续期；续期失败会在卡片上提示重新登录，不会静默使用失效凭证。
 - **多账号轮转**：可以存多个账号（在卡片上再登录一次即可添加）。某个账号的会话槽位被占时，
   请求会自动换到下一个账号，不必干等 —— 这是「停止生成后重新提问要等半分钟」的正解。
@@ -25,19 +25,22 @@
 
 ## 参考项目实测模型参数
 
-对齐 `opencode-codearts v1.2.5`（2026-12-13 实测；产品目录的 `context` / `output` 不等于上游硬限制）：
+对齐 `opencode-codearts v1.3.5`（2026-12-27 更新；基础实测 2026-12-13；产品目录的 `context` / `output` 不等于上游硬限制）。
 
-| 请求 id | 真实输入上限 | 输出 | 备注 |
-| --- | ---: | ---: | --- |
-| `GLM-5.2` | 307,200 | 131,072* | 上游响应 `glm-5.2` |
-| `openpangu-2.1-pro` | 512,000 | 70,000 实测 | 目录标称 65,535 仅为代理口径 |
-| `glm-5.3` | 1,044,480 | 131,072* | |
-| `glm-5.3-flash` | ~1,048,576 | 131,072* | 支持图片 |
-| `glm-5.2-sft-harmony` | 196,608 | 131,072* | 响应 id 为 `glm-5.2-harmony` |
-| `deepseek-v4.1-flash-1017` | 1,048,576 | 131,072* | 支持图片 |
-| `kimi-k3` | 1,048,576 | 131,072* | 支持图片 |
-| `kimi-k3.1-pro` | 1,048,576 | 131,072* | 支持图片 |
-| `speed`（智速模式） | 1,048,576 | 131,072* | 实测路由到 `deepseek-v4.1-flash-1017` |
+ModelScope 模型卡按实际 `/v1/model/builtin` 返回的 `model_id` 核对：
+
+| 请求 id | ModelScope 模型卡 | 真实输入上限 | 输出 | 备注 |
+| --- | --- | ---: | ---: | --- |
+| `GLM-5.2` | [ZhipuAI/GLM-5.2](https://modelscope.cn/models/ZhipuAI/GLM-5.2) | 307,200 | 131,072* | 上游响应 `glm-5.2` |
+| `openpangu-2.1-pro` | 无公开模型卡 | 512,000 | 70,000 实测 | 目录标称 65,535 仅为代理口径 |
+| `glm-5.3` | [ZhipuAI/GLM-5.3](https://modelscope.cn/models/ZhipuAI/GLM-5.3) | 1,044,480 | 131,072* | |
+| `glm-5.4` | [ZhipuAI/GLM-5.4](https://modelscope.cn/models/ZhipuAI/GLM-5.4) | 1,048,576（目录） | 65,536 | 新模型（`model_mode: ultimate`，支持图片） |
+| `glm-5.3-flash` | [ZhipuAI/GLM-5.3-Flash](https://modelscope.cn/models/ZhipuAI/GLM-5.3-Flash) | ~1,048,576 | 131,072* | 支持图片 |
+| `glm-5.2-sft-harmony` | 无公开模型卡 | 196,608 | 131,072* | 响应 id 为 `glm-5.2-harmony` |
+| `deepseek-v4.1-flash-1017` | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) | 1,048,576 | 131,072* | 支持图片 |
+| `kimi-k3` | [moonshotai/Kimi-K3](https://modelscope.cn/models/moonshotai/Kimi-K3) | 1,048,576 | 131,072* | 支持图片 |
+| `kimi-k3.1-pro` | [moonshotai/Kimi-K3.1-Pro](https://modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) | 1,048,576 | 131,072* | 支持图片 |
+| `speed`（智速模式） | 无独立模型卡 | 1,048,576 | 131,072* | 实测路由到 `deepseek-v4.1-flash-1017` |
 
 \* 上游参数层接受 `max_tokens=131072`；本插件仍按目录输出上限（65,536 / 65,535）截断，避免触发上游 `InferHub.001001005.400`。
 

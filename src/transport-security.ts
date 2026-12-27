@@ -1,5 +1,5 @@
 /**
- * Optional CodeArts transport security, mirroring CodeArts CLI 26.12.5.
+ * Optional CodeArts transport security, mirroring CodeArts CLI 26.12.8.5.
  *
  * The CLI negotiates a session key with the gateway (P-256 ECDH despite the
  * "SM2" naming), encrypts `/api/v2/chat/completions` bodies with SM4-GCM and
