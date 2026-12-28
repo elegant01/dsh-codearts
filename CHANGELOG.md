@@ -3,6 +3,20 @@
 本文件记录本插件的重要改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.28] - 2026-12-28
+
+### 修复
+
+- **思考档位发现失败不再抹掉已知能力**（#34）：`thinking-variants` 瞬时失败时，
+  沿用上一轮同模型的 `strengths/default`，避免宿主把「本次没拉到」误判成「不支持任何档位」，
+  已选 `high` 等档位的会话不再在出网前被 `UNSUPPORTED_REASONING_EFFORT` 拦下。
+  缺档位的发现按 60 秒起指数退避、5 分钟封顶快速补拉；上游成功返回的新档位仍原样覆盖，
+  成功响应明确没有档位的模型不会被旧值复活。
+- **反向代理 / Tunnel 的可信域名不再被二次回环门拦截**（#35）：`/api/codearts/*`
+  统一使用宿主在路由准入阶段完成的 `trusted-host`、同源 Origin 与认证校验，不再额外要求
+  Host/Origin 等于回环或 `socket.localAddress`。状态与排队轮询遇到 403 时按指数退避，
+  最长 5 分钟一次，恢复成功后回到原周期，不再每 5 秒持续刷失败请求。
+
 ## [1.4.26] - 2026-12-23
 
 ### 新增

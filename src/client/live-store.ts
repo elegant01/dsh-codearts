@@ -26,6 +26,29 @@ const QUEUE_PATH = '/api/codearts/queue'
 const STATUS_INTERVAL_MS = 60_000
 /** 排队位置变得快，又只读本机缓存，5 秒一次足够。 */
 const QUEUE_INTERVAL_MS = 5_000
+const MAX_POLL_INTERVAL_MS = 5 * 60_000
+
+type PollResult = 'ok' | 'backoff'
+
+/** 仅对可信门 403 退避；普通失败仍按原周期重试。 */
+export function startPolling(task: () => Promise<PollResult>, intervalMs: number): () => void {
+  let stopped = false
+  let failures = 0
+  let timer: number | undefined
+  const run = async (): Promise<void> => {
+    if (stopped) return
+    const result = await task()
+    if (stopped) return
+    failures = result === 'backoff' ? failures + 1 : 0
+    const delay = failures === 0 ? intervalMs : Math.min(intervalMs * 2 ** failures, MAX_POLL_INTERVAL_MS)
+    timer = window.setTimeout(() => void run(), delay)
+  }
+  void run()
+  return () => {
+    stopped = true
+    if (timer !== undefined) window.clearTimeout(timer)
+  }
+}
 
 /** 面板/提示用到的账号行。`remain` 为 null 表示这次没拿到积分。 */
 export interface LiveAccountRow {
@@ -134,10 +157,11 @@ function rowsOf(data: CodeArtsWebStatus): LiveAccountRow[] {
   })
 }
 
-async function loadStatus(): Promise<void> {
+async function loadStatus(): Promise<PollResult> {
   try {
     const res = await fetch(STATUS_PATH)
-    if (!res.ok) return
+    if (res.status === 403) return 'backoff'
+    if (!res.ok) return 'ok'
     const data = await res.json() as CodeArtsWebStatus
     publish({
       loaded: true,
@@ -147,42 +171,36 @@ async function loadStatus(): Promise<void> {
   } catch {
     // 本机路由暂时打不通（宿主重启中）：保留上一份快照，不清空界面。
   }
+  return 'ok'
 }
 
-async function loadQueue(): Promise<void> {
+async function loadQueue(): Promise<PollResult> {
   try {
     const res = await fetch(QUEUE_PATH)
+    if (res.status === 403) {
+      publish({ queue: null })
+      return 'backoff'
+    }
     if (!res.ok) {
       publish({ queue: null })
-      return
+      return 'ok'
     }
     const data = await res.json() as { queue?: readonly LiveQueue[] }
     publish({ queue: data.queue?.[0] ?? null })
   } catch {
     // 同上：一次失败不清队列，等下一次轮询。
   }
+  return 'ok'
 }
 
 /**
  * 启动共享轮询。返回停止函数，由客户端插件放进 `ctx.effect`。
  */
 export function startLive(): () => void {
-  let stopped = false
-  const tickStatus = (): void => {
-    if (stopped) return
-    void loadStatus()
-  }
-  const tickQueue = (): void => {
-    if (stopped) return
-    void loadQueue()
-  }
-  tickStatus()
-  tickQueue()
-  const statusTimer = window.setInterval(tickStatus, STATUS_INTERVAL_MS)
-  const queueTimer = window.setInterval(tickQueue, QUEUE_INTERVAL_MS)
+  const stopStatus = startPolling(loadStatus, STATUS_INTERVAL_MS)
+  const stopQueue = startPolling(loadQueue, QUEUE_INTERVAL_MS)
   return () => {
-    stopped = true
-    window.clearInterval(statusTimer)
-    window.clearInterval(queueTimer)
+    stopStatus()
+    stopQueue()
   }
 }

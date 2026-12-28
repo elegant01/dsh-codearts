@@ -432,30 +432,7 @@ describe('DELETE /api/codearts/accounts', () => {
     expect(res.status).toBe(405)
   })
 
-  // 改状态的路由：只校验 Host 不够，DNS-rebinding 页面也能把 Host 写成 127.0.0.1。
-  it('rejects a cross-origin request', async () => {
-    await store.upsert(credential('uid-a'))
-    const res = await call(
-      routes.get(CODEARTS_ACCOUNTS_PATH)!,
-      'DELETE',
-      `${CODEARTS_ACCOUNTS_PATH}?id=uid-a`,
-      { origin: 'http://evil.example' },
-    )
-    expect(res.status).toBe(403)
-    expect(await store.ids()).toEqual(['uid-a'])
-  })
-
-  it('rejects a non-loopback Host', async () => {
-    const res = await call(
-      routes.get(CODEARTS_ACCOUNTS_PATH)!,
-      'DELETE',
-      `${CODEARTS_ACCOUNTS_PATH}?id=uid-a`,
-      { host: 'evil.example' },
-    )
-    expect(res.status).toBe(403)
-  })
-
-  it('requires a loopback Origin for the status route too', async () => {
+  it('accepts an admitted same-origin request', async () => {
     const res = await call(routes.get(CODEARTS_ACCOUNTS_PATH)!, 'DELETE', `${CODEARTS_ACCOUNTS_PATH}?id=x`, { origin: LOOPBACK })
     expect(res.status).toBe(200)
   })
@@ -509,18 +486,6 @@ describe('POST /api/codearts/accounts', () => {
     )
     expect(res.status).toBe(400)
   })
-
-  it('rejects a cross-origin request', async () => {
-    await store.upsert(credential('uid-a'))
-    const res = await call(
-      routes.get(CODEARTS_ACCOUNTS_PATH)!,
-      POST,
-      CODEARTS_ACCOUNTS_PATH,
-      { origin: 'https://evil.example', 'content-type': 'application/json' },
-      JSON.stringify({ id: 'uid-a', paused: true }),
-    )
-    expect(res.status).toBe(403)
-  })
 })
 
 describe('GET /api/codearts/doctor', () => {
@@ -571,30 +536,17 @@ describe('GET /api/codearts/status', () => {
     expect((res.body?.accounts as { id: string }[]).map(a => a.id)).toEqual(['uid-a'])
   })
 
-  // issue #25：DSH webserver 绑局域网 IP 时，浏览器发的 Host/Origin 都是那个 IP，
-  // 以前只认回环地址，整组路由 403。信任「连接实际落到的本机地址」即可恢复。
-  it('accepts a LAN-bound request whose Host matches the socket local address', async () => {
+  // issue #35：宿主已按 --trusted-host 完成准入，插件 handler 不再用回环门二次拦截。
+  it('accepts a trusted-domain request admitted by the host', async () => {
     const res = await call(
       routes.get(CODEARTS_STATUS_PATH)!,
       'GET',
       CODEARTS_STATUS_PATH,
-      { host: '192.168.1.5:3080', origin: 'http://192.168.1.5:3080' },
+      { host: 'dsh.example.com', origin: 'https://dsh.example.com' },
       undefined,
-      '192.168.1.5',
+      '127.0.0.1',
     )
     expect(res.status).toBe(200)
-  })
-
-  it('still rejects a cross-site Origin even when the Host matches the local address', async () => {
-    const res = await call(
-      routes.get(CODEARTS_STATUS_PATH)!,
-      'GET',
-      CODEARTS_STATUS_PATH,
-      { host: '192.168.1.5:3080', origin: 'https://evil.example' },
-      undefined,
-      '192.168.1.5',
-    )
-    expect(res.status).toBe(403)
   })
 
   // 底部那一行要把倍率印成**独立的一段**（`Model X · x0.18`），所以模型条目除了带
@@ -913,11 +865,6 @@ describe('/api/codearts/dock', () => {
       expect(res.status).toBe(400)
     }
   })
-
-  it('rejects a cross-origin request', async () => {
-    const res = await call(routes.get(CODEARTS_DOCK_PATH)!, GET, CODEARTS_DOCK_PATH, { origin: 'https://evil.example' })
-    expect(res.status).toBe(403)
-  })
 })
 
 // 结束守护进程必须和关开关原子地一起做：只杀进程会留下「开关开着却没进程」的状态，
@@ -973,7 +920,7 @@ describe('POST /api/codearts/keeper/stop', () => {
     expect(res.body?.error).toBe('keeper-control-unavailable')
   })
 
-  it('rejects a GET and a cross-origin request', async () => {
+  it('rejects GET', async () => {
     const scoped = mountRoutes({
       store,
       models: () => [],
@@ -981,9 +928,6 @@ describe('POST /api/codearts/keeper/stop', () => {
       setDock: async () => true,
     })
     expect((await call(scoped.get(CODEARTS_KEEPER_STOP_PATH)!, 'GET', CODEARTS_KEEPER_STOP_PATH)).status).toBe(405)
-    expect((await call(scoped.get(CODEARTS_KEEPER_STOP_PATH)!, POST, CODEARTS_KEEPER_STOP_PATH, {
-      origin: 'https://evil.example',
-    })).status).toBe(403)
   })
 })
 
@@ -1000,11 +944,6 @@ describe('GET /api/codearts/queue', () => {
     const res = await call(routes.get(CODEARTS_QUEUE_PATH)!, 'GET', CODEARTS_QUEUE_PATH)
     expect(res.status).toBe(200)
     expect(res.body?.queue).toEqual([])
-  })
-
-  it('rejects untrusted requests', async () => {
-    const res = await call(routes.get(CODEARTS_QUEUE_PATH)!, 'GET', CODEARTS_QUEUE_PATH, { host: 'evil.example' })
-    expect(res.status).toBe(403)
   })
 })
 

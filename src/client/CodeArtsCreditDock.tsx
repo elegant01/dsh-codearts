@@ -27,7 +27,7 @@ import type { UsageTotals } from '../usage.ts'
 import { stripModelSuffixes } from '../catalog.ts'
 import { buildDockLine, DOCK_SEGMENT_SEPARATOR } from './dock-line.ts'
 import { dockSnapshot, publishDock, subscribeDock } from './dock-store.ts'
-import { setLiveActiveProvider } from './live-store.ts'
+import { setLiveActiveProvider, startPolling } from './live-store.ts'
 import {
   ensureSuppressStyle,
   markForeignDockEntries,
@@ -282,15 +282,16 @@ export function CodeArtsCreditDock({ useProjection, t, zone = 'dock', onOpenSett
     }
   }, [])
 
-  const loadStatus = useCallback(async (force: boolean): Promise<void> => {
+  const loadStatus = useCallback(async (force: boolean): Promise<'ok' | 'backoff'> => {
     try {
       const res = await fetch(force ? `${STATUS_PATH}?force=1` : STATUS_PATH, {
         headers: { Accept: 'application/json' },
         credentials: 'same-origin',
       })
-      if (!res.ok) return
+      if (res.status === 403) return 'backoff'
+      if (!res.ok) return 'ok'
       const data = (await res.json().catch(() => undefined)) as CodeArtsWebStatus | undefined
-      if (data === undefined || !mounted.current) return
+      if (data === undefined || !mounted.current) return 'ok'
       // 开关也进共享状态：别的卡片实例（设置页 / 侧边栏）立即同步。
       if (data.dock !== undefined) publishDock({ dock: data.dock })
       setRows(rowsOf(data))
@@ -307,12 +308,13 @@ export function CodeArtsCreditDock({ useProjection, t, zone = 'dock', onOpenSett
         : data.credits === undefined ? [] : [data.credits]
       if (pool.length === 0) {
         setRemain(null)
-        return
+        return 'ok'
       }
       setRemain(Math.round(pool.reduce((sum, item) => sum + item.credits.total.remain, 0)))
     } catch {
       // 积分是锦上添花，拉不到就别显示 —— 别在对话底部弹错误打扰用户。
     }
+    return 'ok'
   }, [])
 
   useEffect(() => {
@@ -322,12 +324,7 @@ export function CodeArtsCreditDock({ useProjection, t, zone = 'dock', onOpenSett
       setAnchor(null)
       return
     }
-    let timer: number | undefined
-    void loadStatus(false)
-    timer = window.setInterval(() => void loadStatus(false), REFRESH_INTERVAL_MS)
-    return () => {
-      if (timer !== undefined) window.clearInterval(timer)
-    }
+    return startPolling(() => loadStatus(false), REFRESH_INTERVAL_MS)
   }, [active, loadStatus])
 
   // 排队只在等上游开流时有值；没有排队就保持安静，别在底部常驻一个「排队 0」。
@@ -336,25 +333,24 @@ export function CodeArtsCreditDock({ useProjection, t, zone = 'dock', onOpenSett
       setQueued(null)
       return
     }
-    let timer: number | undefined
-    const refresh = async (): Promise<void> => {
+    return startPolling(async () => {
       try {
         const res = await fetch(QUEUE_PATH, {
           headers: { Accept: 'application/json' },
           credentials: 'same-origin',
         })
-        if (!res.ok) return
+        if (res.status === 403) {
+          if (mounted.current) setQueued(null)
+          return 'backoff'
+        }
+        if (!res.ok) return 'ok'
         const data = (await res.json().catch(() => undefined)) as { queue?: QueueEntry[] } | undefined
         if (mounted.current) setQueued(data?.queue?.[0] ?? null)
       } catch {
         // 排队信息是提示性的，拉不到就当没排队。
       }
-    }
-    void refresh()
-    timer = window.setInterval(refresh, QUEUE_INTERVAL_MS)
-    return () => {
-      if (timer !== undefined) window.clearInterval(timer)
-    }
+      return 'ok'
+    }, QUEUE_INTERVAL_MS)
   }, [active])
 
   const close = useCallback(() => setAnchor(null), [])

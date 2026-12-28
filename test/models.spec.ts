@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   backfillParams,
   benefitBlockedModels,
+  carryKnownThinking,
   carryKnownWindows,
   catalogSignature,
   clearBenefitBlocked,
@@ -185,6 +186,22 @@ describe('carryKnownWindows', () => {
     const carried = carryKnownWindows(previous, [model('Custom-1M', { contextWindow: 32_768 })])
     expect(carried[0]?.contextWindow).toBe(32_768)
     expect(carried[0]?.contextWindowKnown).toBeUndefined()
+  })
+})
+
+describe('carryKnownThinking', () => {
+  it('keeps known strengths without replacing a fresh upstream value', () => {
+    const previous = [model('GLM-5.2', { thinking: { strengths: ['high', 'max'], default: 'high' } })]
+    const missing = carryKnownThinking(previous, [model('glm-5.2')])
+    expect(missing[0]?.thinking).toEqual({ strengths: ['high', 'max'], default: 'high' })
+
+    const fresh = carryKnownThinking(previous, [model('GLM-5.2', { thinking: { strengths: ['low'] } })])
+    expect(fresh[0]?.thinking?.strengths).toEqual(['low'])
+  })
+
+  it('does not resurrect models or invent thinking for unknown models', () => {
+    const previous = [model('retired', { thinking: { strengths: ['high'] } })]
+    expect(carryKnownThinking(previous, [model('GLM-5.2')])).toEqual([model('GLM-5.2')])
   })
 })
 
@@ -971,5 +988,29 @@ describe('refreshCatalog 的显示名', () => {
     const glm = catalog.current().find(m => m.id === 'GLM-5.2')
     expect(glm?.contextWindow).toBe(202_752)
     expect(glm?.contextWindowKnown).toBe(true)
+    expect(glm?.thinking).toEqual({ strengths: ['high', 'max'], default: 'high' })
+  })
+
+  it('thinking-variants 成功返回空档位时允许清除旧值', async () => {
+    stubFetch({
+      '/v1/model/builtin': () => json(BUILTIN_BODY),
+      '/api/v1/gateway/config': () => json(BENEFIT_BODY),
+      '/v1/agent-center/agents/useragents': () => json(AGENT_LIST_BODY),
+      '/v1/agent-center/agents/detail': () => json(AGENT_DETAIL_BODY),
+      '/v1/model/thinking-variants': () => json(THINKING_BODY),
+    })
+    const catalog = new CodeArtsCatalog()
+    await refreshCatalog(oneAccountStore(), catalog)
+    expect(catalog.current().find(m => m.id === 'GLM-5.2')?.thinking).toBeDefined()
+
+    stubFetch({
+      '/v1/model/builtin': () => json(BUILTIN_BODY),
+      '/api/v1/gateway/config': () => json(BENEFIT_BODY),
+      '/v1/agent-center/agents/useragents': () => json(AGENT_LIST_BODY),
+      '/v1/agent-center/agents/detail': () => json(AGENT_DETAIL_BODY),
+      '/v1/model/thinking-variants': () => json('{"variants":{}}'),
+    })
+    await refreshCatalog(oneAccountStore(), catalog)
+    expect(catalog.current().find(m => m.id === 'GLM-5.2')?.thinking).toBeUndefined()
   })
 })

@@ -12,6 +12,7 @@
  */
 
 import {
+  carryKnownThinking,
   carryKnownWindows,
   isBenefitModel,
   mergeModelLists,
@@ -114,7 +115,13 @@ export async function refreshCatalog(
   if (!outcome.anySucceeded || outcome.models.length === 0) return outcome
   // 「成功但不完整」的一轮不许把已知窗口降级（issue #12）：本轮没拿到可信窗口的
   // 记录沿用上一轮同 id 的值，其余一切以本轮为准（下架的模型照常消失）。
-  const models = carryKnownWindows(catalog.current(), outcome.models)
+  const carriedWindows = carryKnownWindows(catalog.current(), outcome.models)
+  // thinking-variants 整体失败也不能把已知档位抹成「不支持推理」（issue #34）。
+  // 只有明确看到这一路失败才携带；成功响应里没给某模型，仍然是真实的无档位。
+  const thinkingFailed = outcome.accounts.some(account =>
+    account.ok && account.errors.some(error => error.source === 'thinking'),
+  )
+  const models = thinkingFailed ? carryKnownThinking(catalog.current(), carriedWindows) : carriedWindows
   // 福利名单取所有成功账号的并集：漏标一次就是一次 InferHub.002002009.404。
   setDiscoveredBenefitModels(models.filter(model => model.benefit === true).map(model => model.id))
   // 名字必须按**提交后**的福利集合来定：福利模型的 id 也可能同时出现在内置 / agent 两路里，

@@ -433,6 +433,19 @@ export function carryKnownWindows(
   })
 }
 
+/** thinking-variants 请求失败时保留上一轮档位；成功的响应仍可真实增删档位。 */
+export function carryKnownThinking(
+  previous: readonly CodeArtsModelInfo[],
+  next: readonly CodeArtsModelInfo[],
+): readonly CodeArtsModelInfo[] {
+  const known = new Map(previous.map(model => [model.id.trim().toLowerCase(), model.thinking] as const))
+  return next.map(model => {
+    if (model.thinking !== undefined) return model
+    const thinking = known.get(model.id.trim().toLowerCase())
+    return thinking === undefined ? model : { ...model, thinking }
+  })
+}
+
 /**
  * 目录里某个模型的窗口覆盖改动（issue #9 / #17）。纯函数，`window: null` = 清除。
  *
