@@ -15,27 +15,32 @@
  */
 
 import type { ReactElement } from 'react'
-import { liveActiveProvider, liveSnapshot } from './live-store.ts'
+import { liveActiveProvider, liveSnapshot, type LiveSnapshot } from './live-store.ts'
 
 const HINT_KEYS = {
   signedOut: 'placeholderSignedOut',
   expired: 'placeholderExpired',
   queued: 'placeholderQueued',
+  rateLimited: 'placeholderCooling',
 } as const
 
 /**
  * 为当前会话选一条提示文案；没有可说的返回 null。
  * @param t - 插件 locale 的翻译函数。
+ * @param snap - 实时状态快照；默认取共享 store（便于单测注入）。
+ * @param active - 当前会话 provider 是否 codearts；默认取共享 store。
  */
 export function pickComposerHint(
   t: (key: string, params?: Record<string, string | number>) => string,
+  snap: LiveSnapshot = liveSnapshot(),
+  active: boolean = liveActiveProvider(),
 ): string | null {
-  if (!liveActiveProvider()) return null
-  const snap = liveSnapshot()
+  if (!active) return null
   if (!snap.loaded) return null
   if (snap.status === 'signed-out') return t(HINT_KEYS.signedOut)
   if (snap.status === 'expired') return t(HINT_KEYS.expired)
   if (snap.queue !== null) return t(HINT_KEYS.queued, { position: snap.queue.position })
+  if (snap.rateLimitWaitSeconds !== null) return t(HINT_KEYS.rateLimited, { seconds: snap.rateLimitWaitSeconds })
   return null
 }
 

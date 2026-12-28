@@ -231,6 +231,8 @@ export interface CodeArtsSettingsKey {
   placeholderExpired: string
   /** {position} 排队位次。 */
   placeholderQueued: string
+  /** {seconds} 上游限流冷却剩余秒数。 */
+  placeholderCooling: string
   /** 用户消息操作行里的排队标识与悬浮说明。 */
   userActionQueue: string
   userActionQueueTitle: string
@@ -490,6 +492,7 @@ export const zh: CodeArtsSettingsKey = {
   placeholderSignedOut: '输入消息（CodeArts 尚未登录）',
   placeholderExpired: '输入消息（CodeArts 登录已过期）',
   placeholderQueued: '输入消息（CodeArts 排队第 {position} 位）',
+  placeholderCooling: '输入消息（上游限流，约 {seconds} 秒后重试）',
   userActionQueue: 'CodeArts 排队第 {position} 位',
   userActionQueueTitle: '点击查看 CodeArts 各账号剩余积分',
   tabDisplay: '显示',
@@ -744,6 +747,7 @@ export const en: CodeArtsSettingsKey = {
   placeholderSignedOut: 'Message (CodeArts is not signed in)',
   placeholderExpired: 'Message (CodeArts sign-in expired)',
   placeholderQueued: 'Message (CodeArts queued at position {position})',
+  placeholderCooling: 'Message (upstream rate limited — retry in ~{seconds}s)',
   userActionQueue: 'CodeArts queued at {position}',
   userActionQueueTitle: 'View remaining credits for each CodeArts account',
   tabDisplay: 'Display',
