@@ -70,6 +70,12 @@ export interface CodeArtsModelInfo {
    */
   ratio?: string
   /**
+   * 是否存在更低的分时段档（如 `off_peak`，见 upstream `hasOffPeakDiscount`）。
+   *
+   * 仅用于卡片给模型挂「低峰优惠」绿叶标；展示的倍率仍是尖峰（`default`）价。
+   */
+  nightDiscount?: boolean
+  /**
    * 该模型走限时福利（免费套餐）路由。
    *
    * 由动态发现填入：福利是按账号授予的，只有拉过 `gateway/config` 才知道某个账号
@@ -377,6 +383,7 @@ function richerModel(current: CodeArtsModelInfo, next: CodeArtsModelInfo): CodeA
     ...(ratio === undefined ? {} : { ratio }),
     ...(thinking === undefined ? {} : { thinking }),
     ...(benefit ? { benefit: true } : {}),
+    ...(keep.nightDiscount === true || drop.nightDiscount === true ? { nightDiscount: true } : {}),
   }
   if (ctxFrom.contextWindowKnown === true) merged.contextWindowKnown = true
   else delete merged.contextWindowKnown
@@ -430,19 +437,6 @@ export function carryKnownWindows(
       // 「改回跟随上游」要用的标称值也跟着旧记录走，不能只搬生效值。
       ...(old.contextWindowDiscovered === undefined ? {} : { contextWindowDiscovered: old.contextWindowDiscovered }),
     }
-  })
-}
-
-/** thinking-variants 请求失败时保留上一轮档位；成功的响应仍可真实增删档位。 */
-export function carryKnownThinking(
-  previous: readonly CodeArtsModelInfo[],
-  next: readonly CodeArtsModelInfo[],
-): readonly CodeArtsModelInfo[] {
-  const known = new Map(previous.map(model => [model.id.trim().toLowerCase(), model.thinking] as const))
-  return next.map(model => {
-    if (model.thinking !== undefined) return model
-    const thinking = known.get(model.id.trim().toLowerCase())
-    return thinking === undefined ? model : { ...model, thinking }
   })
 }
 
@@ -543,6 +537,7 @@ export function backfillParams(
       supportsImages: current.supportsImages || fallback.supportsImages,
       // 倍率只来自发现：参数表里的占位条目没有 ratio，绝不能拿它当兜底。
       ...(current.ratio === undefined ? {} : { ratio: current.ratio }),
+      ...(current.nightDiscount === true ? { nightDiscount: true } : {}),
       ...(current.thinking === undefined ? {} : { thinking: current.thinking }),
       ...(current.benefit === true ? { benefit: true } : {}),
     })
