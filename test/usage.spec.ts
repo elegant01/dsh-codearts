@@ -482,6 +482,67 @@ describe('failure and latency accounting', () => {
   })
 })
 
+describe('reloadFromDiskMerging', () => {
+  const at = (day: number, hour = 9): number => new Date(2026, 8, day, hour, 30, 0).getTime()
+  const totals = (requests: number): Record<string, number> => ({
+    requests,
+    promptTokens: requests * 10,
+    completionTokens: requests,
+    totalTokens: requests * 11,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+  })
+
+  it('merges newer writes from another process into an already-loaded tracker', async () => {
+    const path = join(dir, '.codearts-usage.json')
+    const now = at(30)
+    const tracker = new CodeArtsUsageTracker({ path, saveDebounceMs: 0, now: () => now })
+    await tracker.load()
+    tracker.noteRequest('uid-a', 'GLM-5.2', now) // 本进程 1 次请求，已落盘
+    await tracker.flush()
+
+    // 另一个进程把同一账本写到 5 次请求：只读一次的实现会一直停在 1。
+    await writeFile(path, JSON.stringify({
+      version: 1,
+      days: { [localDateKey(now)]: { models: { 'GLM-5.2': totals(5) }, accounts: { 'uid-a': totals(5) } } },
+    }), 'utf8')
+
+    await tracker.reloadFromDiskMerging()
+    expect(tracker.snapshot(now).today.requests).toBe(5)
+  })
+
+  it('keeps the newer in-memory increment and never sums (no double counting)', async () => {
+    const path = join(dir, '.codearts-usage.json')
+    const now = at(30)
+    // 防抖拉长：本进程的增量不会落盘，模拟「内存比磁盘新」。
+    const tracker = new CodeArtsUsageTracker({ path, saveDebounceMs: 60_000, now: () => now })
+    await tracker.load()
+    await writeFile(path, JSON.stringify({
+      version: 1,
+      days: { [localDateKey(now)]: { models: { 'GLM-5.2': totals(2) }, accounts: {} } },
+    }), 'utf8')
+    await tracker.reloadFromDiskMerging() // 内存 = 2
+    tracker.noteRequest('uid-a', 'GLM-5.2', now) // 内存 = 3（未落盘）
+
+    await writeFile(path, JSON.stringify({
+      version: 1,
+      days: { [localDateKey(now)]: { models: { 'GLM-5.2': totals(5) }, accounts: {} } },
+    }), 'utf8')
+    await tracker.reloadFromDiskMerging() // max(3,5)=5；若实现是相加则会是 8
+    expect(tracker.snapshot(now).today.requests).toBe(5)
+    await tracker.flush()
+  })
+
+  it('is a no-op without a ledger path (in-memory only)', async () => {
+    const now = at(30)
+    const tracker = new CodeArtsUsageTracker({ now: () => now })
+    await tracker.load()
+    tracker.noteRequest('uid-a', 'GLM-5.2', now)
+    await expect(tracker.reloadFromDiskMerging()).resolves.toBeUndefined()
+    expect(tracker.snapshot(now).today.requests).toBe(1)
+  })
+})
+
 describe('codeartsUsagePath', () => {
   it('lives next to the account document under DSH_HOME', () => {
     expect(codeartsUsagePath('/tmp/home')).toBe(join('/tmp/home', '.codearts-usage.json'))

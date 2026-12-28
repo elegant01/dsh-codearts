@@ -186,6 +186,51 @@ function mergeTotals(into: UsageTotals, from: UsageTotals): void {
   addTotals(into, from)
 }
 
+/** 逐字段取 max（读路径合并磁盘与内存用；计数器只增不减，max 不会重复计数）。 */
+function maxTotals(into: UsageTotals, from: UsageTotals): void {
+  into.requests = Math.max(into.requests, from.requests)
+  into.promptTokens = Math.max(into.promptTokens, from.promptTokens)
+  into.completionTokens = Math.max(into.completionTokens, from.completionTokens)
+  into.totalTokens = Math.max(into.totalTokens, from.totalTokens)
+  into.cachedTokens = Math.max(into.cachedTokens, from.cachedTokens)
+  into.reasoningTokens = Math.max(into.reasoningTokens, from.reasoningTokens)
+}
+
+function maxStore(a: Record<string, UsageTotals>, b: Record<string, UsageTotals>): Record<string, UsageTotals> {
+  const out: Record<string, UsageTotals> = {}
+  for (const [key, totals] of Object.entries(a)) out[key] = { ...totals }
+  for (const [key, totals] of Object.entries(b)) {
+    const current = out[key]
+    if (current === undefined) out[key] = { ...totals }
+    else maxTotals(current, totals)
+  }
+  return out
+}
+
+function maxCounts(a: Record<string, number>, b: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = { ...a }
+  for (const [key, count] of Object.entries(b)) out[key] = Math.max(out[key] ?? 0, count)
+  return out
+}
+
+function mergeDayMax(a: UsageDay, b: UsageDay): UsageDay {
+  const merged: UsageDay = { models: maxStore(a.models, b.models), accounts: maxStore(a.accounts, b.accounts) }
+  if (a.hours !== undefined || b.hours !== undefined) merged.hours = maxStore(a.hours ?? {}, b.hours ?? {})
+  if (a.failures !== undefined || b.failures !== undefined) merged.failures = maxCounts(a.failures ?? {}, b.failures ?? {})
+  if (a.failuresByAccount !== undefined || b.failuresByAccount !== undefined) {
+    merged.failuresByAccount = maxCounts(a.failuresByAccount ?? {}, b.failuresByAccount ?? {})
+  }
+  if (a.ttft !== undefined || b.ttft !== undefined) {
+    const left = a.ttft ?? []
+    const right = b.ttft ?? []
+    const length = Math.max(left.length, right.length, TTFT_BUCKET_COUNT)
+    const buckets = new Array<number>(length).fill(0)
+    for (let index = 0; index < length; index += 1) buckets[index] = Math.max(left[index] ?? 0, right[index] ?? 0)
+    merged.ttft = buckets
+  }
+  return merged
+}
+
 /** 本地日期键 YYYY-MM-DD（不用 toISOString：那是 UTC，会把跨零点的用量算到前一天）。 */
 export function localDateKey(at: number = Date.now()): string {
   const d = new Date(at)
@@ -336,6 +381,49 @@ export class CodeArtsUsageTracker {
   async load(): Promise<void> {
     this.loading ??= this.readFile()
     return this.loading
+  }
+
+  /**
+   * 把磁盘账本重新读出来，与内存按「逐字段取 max」合并（读路径专用）。
+   *
+   * 背景：`load()` 只读一次磁盘；当同一个账本文件被多个进程共用时（例如长驻的
+   * 宿主进程 + headless/CLI 一次性运行 + 多实例共用同一 DSH_HOME），读方进程会
+   * 永久停在启动那一刻的快照，`/status` 的用量永远只算本进程发出的那部分
+   * （本机实测：接口长期 71、文件已 167）。合并而不是覆盖：计数器只增不减，取 max
+   * 既能吸收其他进程写入的新数据，又保留本进程尚未落盘的最新增量，且不会像
+   * 「相加」那样把同一份重复计入。
+   */
+  async reloadFromDiskMerging(): Promise<void> {
+    if (this.path === undefined) return
+    let raw: string
+    try {
+      raw = await readFile(this.path, 'utf8')
+    } catch {
+      return
+    }
+    let parsed: Partial<UsageFile>
+    try {
+      parsed = JSON.parse(raw) as Partial<UsageFile>
+    } catch {
+      return
+    }
+    if (parsed.version !== 1 || typeof parsed.days !== 'object' || parsed.days === null) return
+    for (const [date, dayRaw] of Object.entries(parsed.days)) {
+      if (typeof dayRaw !== 'object' || dayRaw === null) continue
+      const stored = dayRaw as UsageDay
+      const disk: UsageDay = { models: normalizeStore(stored.models), accounts: normalizeStore(stored.accounts) }
+      if (stored.hours !== undefined) disk.hours = normalizeStore(stored.hours)
+      const failures = normalizeCounts(stored.failures)
+      if (failures !== undefined) disk.failures = failures
+      const failuresByAccount = normalizeCounts(stored.failuresByAccount)
+      if (failuresByAccount !== undefined) disk.failuresByAccount = failuresByAccount
+      const ttft = normalizeBuckets(stored.ttft)
+      if (ttft !== undefined) disk.ttft = ttft
+      const mem = this.days.get(date)
+      this.days.set(date, mem === undefined ? disk : mergeDayMax(mem, disk))
+    }
+    this.prune(this.now())
+    this.loaded = true
   }
 
   private async readFile(): Promise<void> {

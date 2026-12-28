@@ -942,9 +942,11 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
   })
 
   let stopped = false
+  let usageReloadTimer: ReturnType<typeof setInterval> | undefined
   ctx.effect(() => () => {
     stopped = true
     queue.dispose()
+    if (usageReloadTimer !== undefined) clearInterval(usageReloadTimer)
     // 账本落盘再关：不然最后几秒的用量会随进程一起丢。
     void usage.flush().catch(() => {})
     void shim.close().catch(() => {})
@@ -1221,6 +1223,15 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
 
   // 账本懒加载：读盘失败/文件不存在都不影响插件启动。
   void usage.load().catch(() => {})
+
+  // 账本只读一次会让长驻进程停在启动快照：本进程之外的写入（headless / CLI / 多实例
+  // 共用同一账本文件）不会进到 /status 的用量里。定期把磁盘账本按 max 并回内存，
+  // 卡片用量才与其他写入对齐（写盘有 2s 防抖，读侧 15s 一次足够且不抢 IO）。
+  const USAGE_RELOAD_MS = 15_000
+  usageReloadTimer = setInterval(() => {
+    void usage.reloadFromDiskMerging().catch(() => {})
+  }, USAGE_RELOAD_MS)
+  usageReloadTimer.unref?.()
 
   // 启动引导：shim 起来 → 注册 provider → 首轮发现，整条链作为 apply 的返回值等待
   // （issue #13）。一次性宿主（--list-models、headless 任务）在 profile 加载完立即
