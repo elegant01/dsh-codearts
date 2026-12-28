@@ -102,6 +102,7 @@ const STATIC_MODEL_MAP: Record<string, string> = {
   'deepseek-v4-flash': 'deepseek-v4-flash-0731',
   'deepseek-v4-pro': 'deepseek-v4-pro-0813',
   'glm-5.3-flash': 'glm-5.3-flash',
+  'glm-5.4': 'GLM-5.4',
 }
 
 export function canonicalModel(id: string): string {
@@ -1447,7 +1448,7 @@ async function fetchBuiltinModels(
   const out: CodeArtsModelInfo[] = []
   for (const raw of asArray(body.builtinModels)) {
     const model = asRecord(raw)
-    if (model.enable === false) continue
+    if (model.enable === false || model.display_enabled === false) continue
     const id = firstString(model.model_id, model.model_name)
     if (id === '') continue
     const ratio = creditRatioOf(model)
@@ -1462,6 +1463,7 @@ async function fetchBuiltinModels(
       maxTokens: positive(model.max_tokens),
       supportsImages: model.supports_images === true,
       ...(ratio === undefined ? {} : { ratio }),
+      upstream: model,
     })
   }
   return out
@@ -1499,6 +1501,7 @@ async function fetchBenefitModels(
       maxTokens: positive(model.max_tokens),
       supportsImages: model.supports_images === true,
       ...(ratio === undefined ? {} : { ratio }),
+      upstream: model,
       benefit: true,
     })
   }
@@ -1576,6 +1579,7 @@ async function fetchAgentModels(
       maxTokens: positive(params.max_tokens) || positive(params.output_context_window),
       supportsImages: model.supports_images === true,
       ...(ratio === undefined ? {} : { ratio }),
+      upstream: model,
     })
   }
   return out

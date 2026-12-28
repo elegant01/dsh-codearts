@@ -76,6 +76,14 @@ export interface CodeArtsModelInfo {
    * 到底有没有它。种子里那份静态名单只是冷启动兜底（见 `isBenefitModel`）。
    */
   benefit?: boolean
+  /**
+   * 上游返回的原始模型记录（原样保留，不做字段裁剪）。
+   *
+   * 内置 / 福利 / agent-center 三路的结构各不相同，`model_desc`、`model_category`、
+   * `model_sku`、`provider`、`channel_source`、`credit`、`time_slots`、`intervals`
+   * 等字段这里都不解释，只保证从发现到目录不丢失。参考实现同样保留完整记录。
+   */
+  upstream?: Record<string, unknown>
 }
 
 /**
@@ -106,6 +114,7 @@ export const FALLBACK_CODEARTS_MODELS: readonly CodeArtsModelInfo[] = [
   { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', contextWindow: 131_072, maxTokens: 65_536, supportsImages: false },
   { id: 'deepseek-v4.1-flash-1017', name: 'DeepSeek-V4.1-Flash-1017', contextWindow: 1_048_576, maxTokens: 65_536, supportsImages: true },
   { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash (福利)', contextWindow: 128_000, maxTokens: 8_000, supportsImages: true },
+  { id: 'glm-5.4', name: 'GLM-5.4', contextWindow: 1_048_576, maxTokens: 65_536, supportsImages: true },
 ]
 
 /**
@@ -544,6 +553,7 @@ export function backfillParams(
       // 倍率只来自发现：参数表里的占位条目没有 ratio，绝不能拿它当兜底。
       ...(current.ratio === undefined ? {} : { ratio: current.ratio }),
       ...(current.thinking === undefined ? {} : { thinking: current.thinking }),
+      ...(current.upstream === undefined ? {} : { upstream: current.upstream }),
       ...(current.benefit === true ? { benefit: true } : {}),
     })
   }
