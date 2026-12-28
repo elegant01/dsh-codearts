@@ -26,29 +26,6 @@ const QUEUE_PATH = '/api/codearts/queue'
 const STATUS_INTERVAL_MS = 60_000
 /** 排队位置变得快，又只读本机缓存，5 秒一次足够。 */
 const QUEUE_INTERVAL_MS = 5_000
-const MAX_POLL_INTERVAL_MS = 5 * 60_000
-
-type PollResult = 'ok' | 'backoff'
-
-/** 仅对可信门 403 退避；普通失败仍按原周期重试。 */
-export function startPolling(task: () => Promise<PollResult>, intervalMs: number): () => void {
-  let stopped = false
-  let failures = 0
-  let timer: number | undefined
-  const run = async (): Promise<void> => {
-    if (stopped) return
-    const result = await task()
-    if (stopped) return
-    failures = result === 'backoff' ? failures + 1 : 0
-    const delay = failures === 0 ? intervalMs : Math.min(intervalMs * 2 ** failures, MAX_POLL_INTERVAL_MS)
-    timer = window.setTimeout(() => void run(), delay)
-  }
-  void run()
-  return () => {
-    stopped = true
-    if (timer !== undefined) window.clearTimeout(timer)
-  }
-}
 
 /** 面板/提示用到的账号行。`remain` 为 null 表示这次没拿到积分。 */
 export interface LiveAccountRow {
@@ -71,6 +48,8 @@ export interface LiveSnapshot {
   accounts: readonly LiveAccountRow[]
   /** 没有排队时为 null。 */
   queue: LiveQueue | null
+  /** 所有可用账号都在冷却/封顶时，最近可恢复的剩余秒数；否则 null。 */
+  rateLimitWaitSeconds: number | null
 }
 
 const EMPTY: LiveSnapshot = {
@@ -78,6 +57,7 @@ const EMPTY: LiveSnapshot = {
   status: 'unknown',
   accounts: [],
   queue: null,
+  rateLimitWaitSeconds: null,
 }
 
 let snapshot: LiveSnapshot = EMPTY
@@ -104,12 +84,32 @@ export function liveActiveProvider(): boolean {
   return activeProvider
 }
 
+/**
+ * 从 `/status` 的账号槽位算出「还要等多久才能发下一个请求」。
+ *
+ * 只要有任何一个可用账号是 `ok`，请求就能落到它上面，不必提示（返回 null）；
+ * 全部可用账号都在 `cooling`（软限流冷却）或 `capped`（会话上限）时，取最近能
+ * 恢复的那个号的剩余秒数；没有可用账号或没有在等待的号也返回 null。
+ */
+export function rateLimitSecondsOf(status: CodeArtsWebStatus): number | null {
+  const slots = status.usage?.slots ?? []
+  const usable = slots.filter(slot => slot.state !== 'disabled')
+  if (usable.length === 0) return null
+  if (usable.some(slot => slot.state === 'ok')) return null
+  const waits = usable
+    .map(slot => slot.remainingSeconds)
+    .filter((value): value is number => typeof value === 'number' && value > 0)
+  if (waits.length === 0) return null
+  return Math.min(...waits)
+}
+
 function publish(patch: Partial<LiveSnapshot>): void {
   const next: LiveSnapshot = { ...snapshot, ...patch }
   if (
     next.loaded === snapshot.loaded
     && next.status === snapshot.status
     && next.queue === snapshot.queue
+    && next.rateLimitWaitSeconds === snapshot.rateLimitWaitSeconds
     && sameAccounts(next.accounts, snapshot.accounts)
   ) return
   snapshot = next
@@ -157,50 +157,56 @@ function rowsOf(data: CodeArtsWebStatus): LiveAccountRow[] {
   })
 }
 
-async function loadStatus(): Promise<PollResult> {
+async function loadStatus(): Promise<void> {
   try {
     const res = await fetch(STATUS_PATH)
-    if (res.status === 403) return 'backoff'
-    if (!res.ok) return 'ok'
+    if (!res.ok) return
     const data = await res.json() as CodeArtsWebStatus
     publish({
       loaded: true,
       status: data.status,
       accounts: rowsOf(data),
+      rateLimitWaitSeconds: rateLimitSecondsOf(data),
     })
   } catch {
     // 本机路由暂时打不通（宿主重启中）：保留上一份快照，不清空界面。
   }
-  return 'ok'
 }
 
-async function loadQueue(): Promise<PollResult> {
+async function loadQueue(): Promise<void> {
   try {
     const res = await fetch(QUEUE_PATH)
-    if (res.status === 403) {
-      publish({ queue: null })
-      return 'backoff'
-    }
     if (!res.ok) {
       publish({ queue: null })
-      return 'ok'
+      return
     }
     const data = await res.json() as { queue?: readonly LiveQueue[] }
     publish({ queue: data.queue?.[0] ?? null })
   } catch {
     // 同上：一次失败不清队列，等下一次轮询。
   }
-  return 'ok'
 }
 
 /**
  * 启动共享轮询。返回停止函数，由客户端插件放进 `ctx.effect`。
  */
 export function startLive(): () => void {
-  const stopStatus = startPolling(loadStatus, STATUS_INTERVAL_MS)
-  const stopQueue = startPolling(loadQueue, QUEUE_INTERVAL_MS)
+  let stopped = false
+  const tickStatus = (): void => {
+    if (stopped) return
+    void loadStatus()
+  }
+  const tickQueue = (): void => {
+    if (stopped) return
+    void loadQueue()
+  }
+  tickStatus()
+  tickQueue()
+  const statusTimer = window.setInterval(tickStatus, STATUS_INTERVAL_MS)
+  const queueTimer = window.setInterval(tickQueue, QUEUE_INTERVAL_MS)
   return () => {
-    stopStatus()
-    stopQueue()
+    stopped = true
+    window.clearInterval(statusTimer)
+    window.clearInterval(queueTimer)
   }
 }
