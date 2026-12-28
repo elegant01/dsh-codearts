@@ -34,6 +34,8 @@ interface ModelChoice {
   blocked?: boolean
   /** 后端已经格式化好的倍率（`x0.18`，福利为 `x0.00`）。 */
   ratio?: string
+  /** 是否有更低的分时段档（挂「低峰优惠」绿叶标；仅标记，不改展示价）。 */
+  nightDiscount?: boolean
   /** 支持图片输入（挂「识图」Tag；纯文本模型缺省）。 */
   supportsImages?: boolean
   /** 本周期累计调用次数（26.12.200 statistics/plugin/models）；没拉到时缺省不显示。 */
@@ -2497,6 +2499,17 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                             {choice.error !== undefined && (
                               <span title={choice.error} style={{ cursor: 'help' }}>
                                 <Tag tone="warning">{t('modelError')}</Tag>
+                              </span>
+                            )}
+                            {choice.nightDiscount === true && (
+                              <span
+                                title="低峰优惠（该型号有分时段折扣）"
+                                aria-label="低峰优惠"
+                                style={{ display: 'inline-flex', alignItems: 'center', marginRight: 4 }}
+                              >
+                                <svg width="11" height="11" viewBox="0 0 24 24" fill="rgb(92,179,0)" aria-hidden="true">
+                                  <path d="M4 20C6 9 13 3 21 3c-1 9-6 15-17 17Z" />
+                                </svg>
                               </span>
                             )}
                             {(choice.ratio !== undefined ||
