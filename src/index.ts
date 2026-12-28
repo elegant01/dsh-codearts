@@ -53,9 +53,10 @@ import {
 } from './autoclaim.ts'
 import { CodeArtsQueueGate } from './queue.ts'
 import { CodeArtsCreditCache } from './credits.ts'
-import { createCodeArtsAdapter, CODEARTS_PROVIDER } from './adapter.ts'
+import { createCodeArtsAdapter, CODEARTS_PROVIDER, type CodeArtsApiProtocol } from './adapter.ts'
 import { probePiAiCompat } from './pi-ai-compat.ts'
-import { createCodeArtsShim, recentRequestShapes, recentUsageShapes } from './shim.ts'
+import { createCodeArtsShim, DEFAULT_ANTHROPIC_MODEL, recentRequestShapes, recentUsageShapes } from './shim.ts'
+import { DEFAULT_VISION_MODEL } from './vision-routing.ts'
 import { registerCodeArtsStatusRoute, runInteractiveLogin, summarizeClaims } from './web-status.ts'
 import type {
   CodeArtsAccountCredits,
@@ -180,6 +181,17 @@ export interface Config {
    * 宿主快照，改了要重载插件才生效。
    */
   retryPolicy?: { maxRetries?: number; initialDelayMs?: number; maxDelayMs?: number }
+  /**
+   * Wire protocol between DSH's pi-ai adapter and the internal loopback shim.
+   * Defaults to `anthropic-messages` (DSH's preferred protocol); set to
+   * `openai-completions` to fall back. Snapshot at provider registration, so a
+   * change requires reloading the plugin.
+   */
+  apiProtocol?: CodeArtsApiProtocol
+  /** Fallback CodeArts model for Anthropic requests whose model name is unknown (default glm-5.3-flash). */
+  anthropicModel?: string
+  /** Vision model used when a text-only model receives a new image (default glm-5.3-flash). */
+  visionModel?: string
   /** 对话输入框下方那行「积分 N」是否显示。缺省 = 显示（老配置不改行为）。 */
   showCreditDock?: boolean
   /** 等上游开流时那行「排队第 N 位」是否显示。缺省 = 显示。 */
@@ -262,6 +274,9 @@ export const Config: z<Config> = z.object({
     initialDelayMs: z.natural(),
     maxDelayMs: z.natural(),
   }).description('Host retry budget for this provider (issue #14). Defaults to 8 retries (≈45.5s of backoff) so it outlasts the 30s account cooldown; changes apply after the plugin reloads.').volatile(),
+  apiProtocol: z.union(['openai-completions', 'anthropic-messages']).default('anthropic-messages').description('Wire protocol between the DSH pi-ai adapter and the internal loopback shim. Defaults to anthropic-messages; changes apply after the plugin reloads.').volatile(),
+  anthropicModel: z.string().default(DEFAULT_ANTHROPIC_MODEL).description('Fallback CodeArts model for Anthropic requests whose model name is unknown (default glm-5.3-flash). Applies immediately.').volatile(),
+  visionModel: z.string().default(DEFAULT_VISION_MODEL).description('Vision model used when a text-only CodeArts model receives a new image (default glm-5.3-flash). Applies immediately.').volatile(),
   showCreditDock: z.boolean().default(true).description('Show the remaining-credits line under the chat input box').volatile(),
   showQueueDock: z.boolean().default(true).description('Show the upstream queue position under the chat input box').volatile(),
   showSidebarPanel: z.boolean().default(false).description('Show a CodeArts icon in the DSH sidebar icon column, opening this page in the middle column').volatile(),
@@ -1217,6 +1232,8 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     // 每次请求实时读：用户在设置里改了覆盖值，不必等下一轮模型发现就生效。
     contextWindowOverrides: () => current().contextWindowOverrides,
     waitInQueue: () => current().queueWaitUntilReady === true,
+    anthropicModel: () => current().anthropicModel,
+    visionModel: () => current().visionModel,
   })
 
   // 账本懒加载：读盘失败/文件不存在都不影响插件启动。
@@ -1258,6 +1275,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
         catalog,
         enabledModels,
         retryPolicy: current().retryPolicy,
+        apiProtocol: current().apiProtocol,
         resolveAttachments: () => ctx.get('attachments'),
       })
 

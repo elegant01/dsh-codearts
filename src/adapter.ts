@@ -17,6 +17,7 @@
 
 import { createProvider } from '@earendil-works/pi-ai'
 import type { Api, Model, Provider, ThinkingLevelMap } from '@earendil-works/pi-ai'
+import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
 import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type { LlmModelInfo, LlmResolvedModelInfo, ResolvedNormalRetryPolicy, RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
@@ -28,6 +29,16 @@ import type { CodeArtsShim } from './shim.ts'
 
 /** Provider route this bundle owns. Keep in sync with cordis.patch.yml. */
 export const CODEARTS_PROVIDER = 'codearts'
+
+/** Wire protocol used between the pi-ai adapter and the loopback shim. */
+export type CodeArtsApiProtocol = 'openai-completions' | 'anthropic-messages'
+
+/**
+ * Anthropic Messages is the default because DSH's llm-pi-ai ships and prefers
+ * Anthropic semantics (thinking prefix binding etc.). The OpenAI route stays
+ * available as a fallback via config.
+ */
+export const DEFAULT_CODEARTS_API_PROTOCOL: CodeArtsApiProtocol = 'anthropic-messages'
 
 /**
  * Provider idle ceiling while one stream read is outstanding.
@@ -176,6 +187,8 @@ export interface CodeArtsAdapterOptions {
   enabledModels?: () => readonly string[] | undefined
   /** issue #14 的 `retryPolicy` 配置；缺省按默认预算（8 次）注册。 */
   retryPolicy?: CodeArtsRetryPolicyConfig
+  /** Wire protocol between pi-ai and the shim; defaults to Anthropic Messages. */
+  apiProtocol?: CodeArtsApiProtocol
   resolveAttachments?: () => AttachmentStore | undefined
 }
 
@@ -208,17 +221,25 @@ export function thinkingFields(strengths: readonly string[] | undefined): {
 }
 
 /** Build one pi-ai model descriptor pointing at the loopback shim. */
-function toPiModel(info: CodeArtsModelInfo, baseUrl: string): Model<Api> {
+export function toPiModel(info: CodeArtsModelInfo, baseUrl: string, protocol: CodeArtsApiProtocol): Model<Api> {
   const thinking = thinkingFields(info.thinking?.strengths)
   return {
     id: info.id,
     name: info.name,
-    api: 'openai-completions',
+    api: protocol,
     provider: CODEARTS_PROVIDER,
     baseUrl,
     input: info.supportsImages === true ? (['text', 'image'] as const) : (['text'] as const),
     reasoning: thinking.reasoning,
     ...(thinking.thinkingLevelMap === undefined ? {} : { thinkingLevelMap: thinking.thinkingLevelMap }),
+    ...(protocol === 'anthropic-messages'
+      ? {
+          // DSH pi-ai runs the Anthropic client against our shim: adaptive thinking
+          // carries high/max via output_config.effort, and empty thinking signatures
+          // replay as thinking blocks (the transform drops them for CodeArts).
+          compat: { forceAdaptiveThinking: true, allowEmptySignature: true },
+        }
+      : {}),
     cost: NO_COST,
     contextWindow: info.contextWindow,
     maxTokens: info.maxTokens,
@@ -227,10 +248,13 @@ function toPiModel(info: CodeArtsModelInfo, baseUrl: string): Model<Api> {
 
 export function createCodeArtsAdapter(options: CodeArtsAdapterOptions): CodeArtsAdapter {
   const { shim, catalog, enabledModels, resolveAttachments } = options
+  const protocol = options.apiProtocol ?? DEFAULT_CODEARTS_API_PROTOCOL
 
   const buildModels = (): Model<Api>[] => {
-    const baseUrl = `${shim.baseUrl()}/v1`
-    return catalog.current().map(info => toPiModel(info, baseUrl))
+    const baseUrl = protocol === 'anthropic-messages'
+      ? `${shim.baseUrl()}/anthropic`
+      : `${shim.baseUrl()}/v1`
+    return catalog.current().map(info => toPiModel(info, baseUrl, protocol))
   }
 
   const base = createProvider({
@@ -248,7 +272,7 @@ export function createCodeArtsAdapter(options: CodeArtsAdapterOptions): CodeArts
       },
     },
     models: buildModels(),
-    api: openAICompletionsApi(),
+    api: protocol === 'anthropic-messages' ? anthropicMessagesApi() : openAICompletionsApi(),
   })
 
   const provider: Provider = { ...base, getModels: () => buildModels() }
