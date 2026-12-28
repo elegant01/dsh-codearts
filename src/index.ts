@@ -29,7 +29,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-authorization'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type { CredentialKey } from '@deepseek-ai/dsh-credentials/types'
-import { CodeArtsAccountStore, codeartsAccountsPath, codeartsDebugLogPath, codeartsRefreshLogPath } from './auth.ts'
+import { AKSK_ACCOUNT_ID, CodeArtsAccountStore, codeartsAccountsPath, codeartsDebugLogPath, codeartsRefreshLogPath } from './auth.ts'
 import { CodeArtsAccountPool, DEFAULT_MAX_CONCURRENT } from './account-pool.ts'
 import {
   catalogSignature,
@@ -243,6 +243,13 @@ export interface Config {
    * 主动选择的行为，所以不默认开。
    */
   queueWaitUntilReady?: boolean
+  /**
+   * SM4-GCM 传输加密（参考 CodeArts CLI 26.12.8.5）。缺省 = **关**。
+   *
+   * 打开后 OpenAI 与 Anthropic 两条入站协议发出的上游聊天请求都会先协商
+   * P-256 会话密钥并加密请求体、解密响应；协商/加密失败自动回退明文。
+   */
+  transportEncrypt?: boolean
 }
 
 interface VolatileValue<T> {
@@ -275,7 +282,7 @@ export const Config: z<Config> = z.object({
     maxDelayMs: z.natural(),
   }).description('Host retry budget for this provider (issue #14). Defaults to 8 retries (≈45.5s of backoff) so it outlasts the 30s account cooldown; changes apply after the plugin reloads.').volatile(),
   apiProtocol: z.union(['openai-completions', 'anthropic-messages']).default('anthropic-messages').description('Wire protocol between the DSH pi-ai adapter and the internal loopback shim. Defaults to anthropic-messages; changes apply after the plugin reloads.').volatile(),
-  anthropicModel: z.string().default(DEFAULT_ANTHROPIC_MODEL).description('Fallback CodeArts model for Anthropic requests whose model name is unknown (default glm-5.3-flash). Applies immediately.').volatile(),
+  anthropicModel: z.string().default(DEFAULT_ANTHROPIC_MODEL).description('Fallback CodeArts model for Anthropic requests whose model name is not in the catalog (default glm-5.3-flash). Applies immediately.').volatile(),
   visionModel: z.string().default(DEFAULT_VISION_MODEL).description('Vision model used when a text-only CodeArts model receives a new image (default glm-5.3-flash). Applies immediately.').volatile(),
   showCreditDock: z.boolean().default(true).description('Show the remaining-credits line under the chat input box').volatile(),
   showQueueDock: z.boolean().default(true).description('Show the upstream queue position under the chat input box').volatile(),
@@ -285,6 +292,7 @@ export const Config: z<Config> = z.object({
   autoClaim: z.boolean().default(false).description('Automatically claim the daily sign-in credits for every signed-in account').volatile(),
   keepAliveDaemon: z.boolean().default(false).description('Keep a detached background process that refreshes the OAuth credential while DSH is closed').volatile(),
   queueWaitUntilReady: z.boolean().default(false).description('When upstream rejects with "queued", keep the stream alive and wait up to 15 minutes for a turn instead of failing (issue #10)').volatile(),
+  transportEncrypt: z.boolean().default(false).description('Encrypt CodeArts chat requests with SM4-GCM (P-256 key exchange, both protocols). Off by default; negotiation/encryption failures fall back to signed plaintext.').volatile(),
 }) as unknown as z<Config>
 
 function settingsCompatNamespace(ctx: Context): SettingsNamespace {
@@ -314,6 +322,7 @@ function concurrencyCaps(value: Readonly<Record<string, number>> | undefined): R
 
 export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
   const config = unwrapConfig(rawConfig)
+  // CodeArts 必须直连：代理环境变量会让 TLS 握手被本地代理重置。
   // 输出上限覆盖是模块级状态（`upstream.maxTokensCeilingFor` 在 shim 的两道钳制里查它），
   // 首轮发现与本进程的第一条请求就要用上，所以先灌进去（issue #15）。
   setMaxTokenOverrides(config.maxTokensOverrides)
@@ -553,6 +562,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     autoClaim: current().autoClaim === true,
     keepAliveDaemon: current().keepAliveDaemon === true,
     queueWait: current().queueWaitUntilReady === true,
+    transportEncrypt: current().transportEncrypt === true,
   })
 
   const setDock = async (patch: Partial<CodeArtsDockFlags>): Promise<boolean> => {
@@ -567,6 +577,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       ...patch.autoClaim === undefined ? {} : { autoClaim: patch.autoClaim },
       ...patch.keepAliveDaemon === undefined ? {} : { keepAliveDaemon: patch.keepAliveDaemon },
       ...patch.queueWait === undefined ? {} : { queueWaitUntilReady: patch.queueWait },
+      ...patch.transportEncrypt === undefined ? {} : { transportEncrypt: patch.transportEncrypt },
     })
     return true
   }
@@ -731,6 +742,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     keeperTimer.unref?.()
   }
 
+  let keeperArming = false
   /** 开关变化时立刻响应：打开就马上起，关掉就撤掉巡检（进程本身留给「结束」按钮）。 */
   const armKeepAliveDaemon = (): void => {
     if (stopped) return
@@ -740,10 +752,19 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       keeperSpawnedAt = 0
       return
     }
-    if (keeperTimer !== undefined) return
-    ensureKeeper()
-    keeperTimer = setTimeout(() => void keeperLoop(), KEEPER_ENSURE_MS)
-    keeperTimer.unref?.()
+    if (keeperTimer !== undefined || keeperArming) return
+    keeperArming = true
+    void store.authMode().then(mode => {
+      keeperArming = false
+      // 常驻守护进程只续 OAuth refresh_token；AK/SK 模式没有可续的凭证。
+      if (stopped || (mode !== 'oauth' && mode !== 'mixed')) return
+      if (current().keepAliveDaemon !== true || keeperTimer !== undefined) return
+      ensureKeeper()
+      keeperTimer = setTimeout(() => void keeperLoop(), KEEPER_ENSURE_MS)
+      keeperTimer.unref?.()
+    }).catch(() => {
+      keeperArming = false
+    })
   }
 
   /**
@@ -754,9 +775,20 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
    * 这种差异排查起来极其费劲。
    */
   const claimAll = async (accountId?: string): Promise<CodeArtsClaimResult> => {
-    const ids = accountId === undefined ? await store.ids() : [accountId]
+    // 签到只走 OAuth 账号：AK/SK 是并存的备用账号，不能调用福利接口。
+    const ids = accountId === undefined
+      ? (await store.dispatchIds()).filter(id => id !== AKSK_ACCOUNT_ID)
+      : accountId === AKSK_ACCOUNT_ID
+        ? []
+        : [accountId]
     if (ids.length === 0) {
-      return { ok: false, claimed: false, state: 'failed', amount: 0, message: 'no usable credential' }
+      return {
+        ok: false,
+        claimed: false,
+        state: 'failed',
+        amount: 0,
+        message: '没有启用中的 OAuth 账号可领取签到（AK/SK 模式下福利接口不可用）',
+      }
     }
     // 逐号串行领：签到是轻量操作，串行能避免同一时刻对福利中心打一串并发。
     const results: CodeArtsClaimAccountResult[] = []
@@ -839,8 +871,12 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     concurrency: () => ({ default: concurrencyNow, caps: { ...concurrencyCapsNow } }),
     setAccountConcurrency,
     pool: () => pool.list(),
-    // 重新登录/贴新 token 成功后，把这个号从禁用里捞出来（disabled 不清的话登录也救不回来）。
-    reviveAccount: id => pool.revive(id),
+    // 重新登录/贴新 token/保存 AK/SK 成功后，把这个号从禁用里捞出来（disabled 不清的话登录也救不回来）。
+    reviveAccount: id => {
+      pool.revive(id)
+      armKeepAliveDaemon()
+      armAutoClaim()
+    },
     usage: () => usage.snapshot(),
     queue: () => queue.snapshot(),
     recentRequests: () => recentRequestShapes(),
@@ -864,6 +900,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     },
     dock,
     setDock,
+    transportEncrypt: () => current().transportEncrypt === true,
     keeper: keeperView,
     stopKeeper: async () => {
       const outcome = await stopKeeperProcess()
@@ -917,7 +954,11 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       async run(session) {
         const outcome = await runInteractiveLogin({
           store,
-          reviveAccount: id => pool.revive(id),
+          reviveAccount: id => {
+            pool.revive(id)
+            armKeepAliveDaemon()
+            armAutoClaim()
+          },
           signal: session.signal,
           notify: notice => session.notify(notice),
           prompt: question => session.prompt(question),
@@ -1129,6 +1170,11 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       autoClaimTimer = undefined
       return
     }
+    if (!['oauth', 'mixed'].includes(await store.authMode())) {
+      // 签到福利接口需要 OAuth 登录态；仅有 AK/SK 时跳过，登录 OAuth 后会重新拉起。
+      autoClaimTimer = undefined
+      return
+    }
     autoClaimTries += 1
     // 跨零点要用这一轮**开始时刻**的日期记账：23:59 发起、00:00 结束的一轮
     // 若按结束时刻记，会把新的一天标成已试过，第二天反而整天空转。
@@ -1164,6 +1210,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
   }
 
   /** 按当前开关状态（重新）拉起自动领取；开关关掉时把在等的定时器撤掉。 */
+  let autoClaimArming = false
   const armAutoClaim = (): void => {
     if (stopped) return
     if (!dock().autoClaim) {
@@ -1172,10 +1219,17 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       autoClaimTries = 0
       return
     }
-    if (autoClaimTimer !== undefined) return
-    autoClaimTries = 0
-    autoClaimTimer = setTimeout(() => void autoClaimLoop(), AUTO_CLAIM_FIRST_DELAY_MS)
-    autoClaimTimer.unref?.()
+    if (autoClaimTimer !== undefined || autoClaimArming) return
+    autoClaimArming = true
+    void store.authMode().then(mode => {
+      autoClaimArming = false
+      if (stopped || (mode !== 'oauth' && mode !== 'mixed') || !dock().autoClaim || autoClaimTimer !== undefined) return
+      autoClaimTries = 0
+      autoClaimTimer = setTimeout(() => void autoClaimLoop(), AUTO_CLAIM_FIRST_DELAY_MS)
+      autoClaimTimer.unref?.()
+    }).catch(() => {
+      autoClaimArming = false
+    })
   }
 
   /**
@@ -1234,6 +1288,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     waitInQueue: () => current().queueWaitUntilReady === true,
     anthropicModel: () => current().anthropicModel,
     visionModel: () => current().visionModel,
+    transportEncrypt: () => current().transportEncrypt === true,
   })
 
   // 账本懒加载：读盘失败/文件不存在都不影响插件启动。

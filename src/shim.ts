@@ -38,6 +38,7 @@ import {
   isQueueReject,
   isQueueRejectText,
   isTpmLimit,
+  isUpstreamRateLimit,
   learnContextWindow,
   learnedContextWindowFor,
   MAX_TOKENS_FLOOR,
@@ -130,6 +131,8 @@ export interface CodeArtsShimOptions {
   anthropicModel?: () => string | undefined
   /** 文本模型带新图片时回落的视觉模型（缺省 glm-5.3-flash）。 */
   visionModel?: () => string | undefined
+  /** SM4-GCM 传输加密开关；缺省关闭，两个入站协议都会读取同一个开关。 */
+  transportEncrypt?: () => boolean
 }
 
 export const DEFAULT_ANTHROPIC_MODEL = 'glm-5.3-flash'
@@ -166,14 +169,28 @@ function isJsonContentType(req: IncomingMessage): boolean {
   return typeof type === 'string' && type.trim().toLowerCase().startsWith('application/json')
 }
 
-function writeJson(res: ServerResponse, status: number, body: unknown): void {
+function writeJson(res: ServerResponse, status: number, body: unknown, extra?: Record<string, string>): void {
   const payload = JSON.stringify(body)
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(payload),
+    ...extra,
+  })
   res.end(payload)
 }
 
 function writeOpenAIError(res: ServerResponse, status: number, kind: string, message: string): void {
-  writeJson(res, status, { error: { message, type: kind, code: kind } })
+  // Align with upstream's model-level TPM/RPM wording while keeping the 429
+  // retryable shape; Anthropic already maps this kind to rate_limit_error.
+  const code = kind === 'soft_rate' && isUpstreamRateLimit(message)
+    ? 'codearts_upstream_rate_limit'
+    : kind
+  writeJson(
+    res,
+    status,
+    { error: { message, type: kind, code } },
+    status === 429 ? { 'Retry-After': '1' } : undefined,
+  )
 }
 
 /** Anthropic error type for an HTTP status / internal kind. */
@@ -623,6 +640,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
   ): Promise<{ prepared: PreparedChatBody; result: ChatResult; head?: Uint8Array }> {
     for (let heal = 0; ; heal += 1) {
       const prepared = prepareChatBody(raw, contextWindow, extraHeaders)
+      if (options.transportEncrypt?.() === true) prepared.transportEncrypt = true
       if (prepared.error !== undefined) {
         return { prepared, result: { ok: false, kind: 'client', status: 400, message: prepared.error } }
       }
@@ -697,7 +715,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
             ok: false,
             kind: 'client',
             status: 400,
-            message: `${prepared.model}: 上下文放不下 —— 本次 prompt 估算约 ${prepared.promptTokens} tokens，已按此降低该模型的本地窗口上界。请压缩上下文（/compact）或新建会话；如果目录里的窗口值不准，可在设置里覆盖该模型的 contextWindow。`,
+            message: `${prepared.model}: 上下文放不下 ${contextWindow > 0 ? `（目录窗口 ${contextWindow} tokens）` : ''}—— 本次 prompt 估算约 ${prepared.promptTokens} tokens，已按此降低该模型的本地窗口上界。请压缩上下文（/compact）或新建会话；如果目录里的窗口值不准，可在设置里覆盖该模型的 contextWindow。`,
           },
         }
       }
@@ -1199,9 +1217,7 @@ export function createCodeArtsShim(options: CodeArtsShimOptions): CodeArtsShim {
       return
     }
     // 排队等过就明说等过多久：否则用户不知道插件已经努力过，只会觉得「又失败了」。
-    const explanation = protocol.kind === 'anthropic'
-      ? (describeNetworkError({ message: lastMessage }) ?? upstreamErrorMessage(lastMessage, lastStatus))
-      : upstreamErrorMessage(lastMessage, lastStatus)
+    const explanation = describeNetworkError({ message: lastMessage }) ?? upstreamErrorMessage(lastMessage, lastStatus)
     const waits: string[] = []
     if (queueWaitedMs >= 1_000) waits.push(`排队重试 ${Math.round(queueWaitedMs / 1000)} 秒`)
     if (localSlotWaitedMs >= 1_000) waits.push(`等本地槽位 ${Math.round(localSlotWaitedMs / 1000)} 秒`)

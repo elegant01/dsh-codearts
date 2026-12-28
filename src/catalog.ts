@@ -76,6 +76,8 @@ export interface CodeArtsModelInfo {
    * 到底有没有它。种子里那份静态名单只是冷启动兜底（见 `isBenefitModel`）。
    */
   benefit?: boolean
+  /** Raw upstream model record, preserved for diagnostics and snapshots. */
+  upstream?: Record<string, unknown>
 }
 
 /**
@@ -544,6 +546,7 @@ export function backfillParams(
       // 倍率只来自发现：参数表里的占位条目没有 ratio，绝不能拿它当兜底。
       ...(current.ratio === undefined ? {} : { ratio: current.ratio }),
       ...(current.thinking === undefined ? {} : { thinking: current.thinking }),
+      ...(current.upstream === undefined ? {} : { upstream: current.upstream }),
       ...(current.benefit === true ? { benefit: true } : {}),
     })
   }
