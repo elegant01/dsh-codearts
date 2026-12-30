@@ -26,6 +26,7 @@ import {
   upstreamErrorMessage,
 } from '../src/upstream.ts'
 import { REQUEST_IMAGE_BUDGETS, resolveCodeArtsRetryPolicy } from '../src/adapter.ts'
+import { requestImageDimensions } from '@deepseek-ai/dsh-attachment'
 
 describe('canonicalModel', () => {
   it('maps the friendly alias to the upstream-registered spelling', () => {
@@ -484,6 +485,20 @@ describe('codearts retry policy', () => {
 
   it('keeps the aggregate image budget under the upstream ~10 MB refusal', () => {
     expect(REQUEST_IMAGE_BUDGETS.maxRequestImageBytes).toBeLessThan(8 * 1024 * 1024)
+  })
+
+  it('caps either image dimension below the upstream 4096px limit', () => {
+    const budget = REQUEST_IMAGE_BUDGETS
+    const project = (width: number, height: number) => requestImageDimensions(
+      width,
+      height,
+      budget.requestImagePixelBudget,
+      budget.requestImageMaxDimension,
+      budget.requestImageMaxDimension,
+    )
+    expect(project(5280, 1000)).toEqual({ width: 3840, height: 727 })
+    expect(project(1000, 5280)).toEqual({ width: 727, height: 3840 })
+    expect(project(1920, 1080)).toEqual({ width: 1920, height: 1080 })
   })
 
   // issue #21：宿主 0.2.3+ 会拿 requestImageBudgetCount 做除数，漏了它得到 NaN，
