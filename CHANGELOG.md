@@ -3,6 +3,14 @@
 本文件记录本插件的重要改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.31] - 2026-12-31
+
+### 修复
+
+- **客户端启动不再报 `require("node:crypto") missed the module table`**：显示开关的默认值与类型
+  拆到独立的轻量共享模块，浏览器不再经由 `web-status.ts` 拉入 OAuth、账号存储与 SM4 依赖树；
+  新增客户端模块边界回归，服务端公开契约保持不变。
+
 ## [1.4.30] - 2026-12-31
 
 ### 新增

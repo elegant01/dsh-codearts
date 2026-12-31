@@ -1,5 +1,14 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { dockSnapshot, publishDock, subscribeDock } from '../src/client/dock-store.ts'
+
+describe('client module boundary', () => {
+  it('takes dock defaults from the light shared contract instead of server routes', () => {
+    const source = readFileSync(new URL('../src/client/dock-store.ts', import.meta.url), 'utf8')
+    expect(source).toContain("../dock-flags.ts")
+    expect(source).not.toContain("../web-status.ts")
+  })
+})
 
 // 模块级单例，没有重置入口：把断言串成一条时间线，顺序就是真实使用顺序。
 describe('dock store', () => {
