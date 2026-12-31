@@ -10,6 +10,7 @@ import {
   CodeArtsCatalog,
   creditRatioLabel,
   discoveredBenefitModels,
+  FALLBACK_CODEARTS_MODELS,
   isBenefitBlocked,
   isBenefitModel,
   markBenefitBlocked,
@@ -65,6 +66,23 @@ describe('mergeModelLists', () => {
     expect(merged[0]?.benefit).toBe(true)
   })
 
+  it('selects one complete raw record instead of fabricating a merged upstream response', () => {
+    const builtin = { model_id: 'GLM-5.2', model_desc: '内置原文' }
+    const agent = { model_name: 'GLM-5.2', model_desc: 'agent 原文' }
+    const merged = mergeModelLists([
+      [model('GLM-5.2', { upstream: builtin, upstreamSource: 'builtin' })],
+      [model('GLM-5.2', {
+        contextWindow: 202_752,
+        contextWindowKnown: true,
+        upstream: agent,
+        upstreamSource: 'agent',
+      })],
+    ])
+    expect(merged[0]?.upstream).toEqual(agent)
+    expect(merged[0]?.upstreamSource).toBe('agent')
+    expect(merged[0]?.upstream).not.toHaveProperty('model_id')
+  })
+
   it('sorts by lowercase id so the picker order is stable across refreshes', () => {
     const merged = mergeModelLists([[model('Qwen3-VL-235B')], [model('GLM-5.2')], [model('deepseek-v4.1-flash')]])
     expect(merged.map(m => m.id)).toEqual(['deepseek-v4.1-flash', 'GLM-5.2', 'Qwen3-VL-235B'])
@@ -74,9 +92,10 @@ describe('mergeModelLists', () => {
     // 实测 agent-center 带 credit、内置不带；合并后倍率不能丢。
     const merged = mergeModelLists([
       [model('glm-5.2-sft-harmony', { contextWindow: 202_752, maxTokens: 65_536 })],
-      [model('glm-5.2-sft-harmony', { ratio: '0.7x' })],
+      [model('glm-5.2-sft-harmony', { ratio: '0.7x', nightDiscount: true })],
     ])
     expect(merged[0]?.ratio).toBe('0.7x')
+    expect(merged[0]?.nightDiscount).toBe(true)
     expect(merged[0]?.maxTokens).toBe(65_536)
   })
 
@@ -135,6 +154,7 @@ describe('catalogSignature', () => {
       { ...base, maxTokens: 65_536 },
       { ...base, supportsImages: true },
       { ...base, ratio: '0.18x' },
+      { ...base, nightDiscount: true },
       { ...base, benefit: true },
       { ...base, thinking: { strengths: ['high', 'max'], default: 'high' } },
     ]
@@ -296,13 +316,14 @@ describe('backfillParams', () => {
 
   it('fills zeroed fields but never adds a model discovery did not return', () => {
     const filled = backfillParams(
-      [model('OpenPangu-2.0-Pro', { contextWindow: 524_288, maxTokens: 0, ratio: '0.7x' })],
+      [model('OpenPangu-2.0-Pro', { contextWindow: 524_288, maxTokens: 0, ratio: '0.7x', nightDiscount: true })],
       [...params, model('GLM-5.1', { contextWindow: 128_000, maxTokens: 8_000 })],
     )
     const pro = filled.find(m => m.id === 'OpenPangu-2.0-Pro')
     expect(pro?.maxTokens).toBe(4_000) // 发现没给 -> 参数表补
     expect(pro?.contextWindow).toBe(524_288) // 发现给了 -> 不被占位值覆盖
     expect(pro?.ratio).toBe('0.7x') // 倍率只来自发现，补参数时原样带过去
+    expect(pro?.nightDiscount).toBe(true)
     // 表里有、上游没给：目录里就不该出现它（列表只反映上游现状，不做兜底）。
     expect(filled.map(m => m.id)).toEqual(['OpenPangu-2.0-Pro'])
   })
@@ -319,6 +340,16 @@ describe('backfillParams', () => {
     const filled = backfillParams([model('OpenPangu-2.0-Pro', { contextWindow: 0, maxTokens: 0 })], params)
     expect(filled[0]?.contextWindow).toBe(32_000)
     expect(filled[0]?.contextWindowKnown).toBeUndefined()
+  })
+
+  it('carries the selected raw record through parameter backfill', () => {
+    const upstream = { model_desc: '旗舰', credit: [{ ratio_display: '0.18x' }] }
+    const filled = backfillParams(
+      [model('OpenPangu-2.0-Pro', { contextWindow: 0, maxTokens: 0, upstream, upstreamSource: 'agent' })],
+      params,
+    )
+    expect(filled[0]?.upstream).toEqual(upstream)
+    expect(filled[0]?.upstreamSource).toBe('agent')
   })
 })
 
@@ -629,8 +660,11 @@ describe('fetchModels', () => {
     expect(byId.get('Qwen3-VL-235B')?.contextWindowKnown).toBeUndefined()
     // 倍率取默认时段；内置 / agent 两路都给的模型合并后不能丢。
     expect(byId.get('GLM-5.2')?.ratio).toBe('0.7x')
+    expect(byId.get('GLM-5.2')?.nightDiscount).toBe(true)
     expect(byId.get('glm-5.2-sft-harmony')?.ratio).toBe('0.7x')
+    expect(byId.get('glm-5.2-sft-harmony')?.nightDiscount).toBeUndefined()
     expect(byId.get('deepseek-v4-flash-0731')?.ratio).toBe('0.18x')
+    expect(byId.get('deepseek-v4-flash-0731')?.nightDiscount).toBe(true)
     // 上游没有 credit 的模型：不编造倍率，界面上就不显示。
     expect(byId.get('Qwen3-VL-235B')?.ratio).toBeUndefined()
     // 显示名不等于注册名时，注册名当 id（否则会多出一个选不得的假模型）。
@@ -646,6 +680,68 @@ describe('fetchModels', () => {
     expect(byId.get('GLM-5.2')?.thinking).toEqual({ strengths: ['high', 'max'], default: 'high' })
     expect(byId.get('glm-5.2-sft-harmony')?.thinking?.strengths).toEqual(['high'])
     expect(byId.get('Qwen3-VL-235B')?.thinking).toBeUndefined()
+  })
+
+  it('keeps the complete builtin raw record through discovery and backfill', async () => {
+    const builtin = {
+      model_id: 'GLM-5.2',
+      model_name: 'GLM-5.2',
+      model_desc: '最新旗舰模型',
+      model_mode: 'fastmode',
+      model_category: '文本生成',
+      model_sku: 'sku-1',
+      provider: 'glm',
+      channel_source: 'builtin',
+      enable: true,
+      display_enabled: true,
+      supports_images: true,
+      context_window: 202_752,
+      max_tokens: 65_536,
+      credit: [{ time_slot_id: 'default', ratio_display: '0.18x' }],
+      time_slots: [{ id: 'default' }],
+      intervals: [{ start: 0, end: 24 }],
+    }
+    stubFetch({
+      '/v1/model/builtin': () => json(JSON.stringify({
+        count: 2,
+        builtinModels: [builtin, { model_id: 'hidden', enable: true, display_enabled: false }],
+      })),
+      '/api/v1/gateway/config': () => json('{"error_code":"0000","result":{"models":[]}}'),
+      '/v1/agent-center/agents/useragents': () => new Response('none', { status: 404 }),
+      '/v1/model/thinking-variants': () => json('{"variants":{}}'),
+    })
+
+    const result = await fetchModels(credential)
+    const discovered = result.models.find(item => item.id === 'GLM-5.2')
+    expect(discovered?.upstream).toEqual(builtin)
+    expect(discovered?.upstreamSource).toBe('builtin')
+    expect(result.models.some(item => item.id === 'hidden')).toBe(false)
+  })
+
+  it('does not invent GLM-5.4 capabilities or OR an explicit supports_images false into true', async () => {
+    stubFetch({
+      '/v1/model/builtin': () => json(JSON.stringify({
+        count: 1,
+        builtinModels: [{
+          model_id: 'glm-5.4',
+          model_name: 'GLM-5.4',
+          enable: true,
+          display_enabled: true,
+          supports_images: false,
+        }],
+      })),
+      '/api/v1/gateway/config': () => json('{"error_code":"0000","result":{"models":[]}}'),
+      '/v1/agent-center/agents/useragents': () => new Response('none', { status: 404 }),
+      '/v1/model/thinking-variants': () => json('{"variants":{}}'),
+    })
+
+    const result = await fetchModels(credential)
+    const glm = result.models.find(item => item.id === 'glm-5.4')
+    expect(glm?.supportsImages).toBe(false)
+    expect(glm?.contextWindow).toBe(32_768)
+    expect(glm?.contextWindowKnown).toBeUndefined()
+    expect(glm?.maxTokens).toBe(8_000)
+    expect(FALLBACK_CODEARTS_MODELS.some(item => item.id.toLowerCase() === 'glm-5.4')).toBe(false)
   })
 
   // issue #11：企业专业版的自定义模型把输出上限放在 output_context_window，
@@ -735,6 +831,19 @@ describe('fetchModels', () => {
 
   // 企业租户（#11 那类用户）的第三方模型清单：先租户设置门禁，再拉清单。
   it('merges the third-party model list when the tenant enables it', async () => {
+    const thirdParty = {
+      // 官方清单的常见形状：参数挂在 model_parameters 下。
+      model_name: 'kimi-k2.6-256k-企业自定义模型',
+      model_desc: '企业租户原文',
+      provider: 'enterprise-vendor',
+      model_parameters: {
+        model_id: '6237543e00000000000000000000abcd',
+        context_window: 216_000,
+        input_context_window: 200_000,
+        output_context_window: 16_000,
+        max_tokens: 0,
+      },
+    }
     stubFetch({
       '/v1/model/builtin': () => json(BUILTIN_BODY),
       '/api/v1/gateway/config': () => json(BENEFIT_BODY),
@@ -746,17 +855,7 @@ describe('fetchModels', () => {
           JSON.stringify({
             total: 2,
             list: [
-              {
-                // 官方清单的常见形状：参数挂在 model_parameters 下。
-                model_name: 'kimi-k2.6-256k-企业自定义模型',
-                model_parameters: {
-                  model_id: '6237543e00000000000000000000abcd',
-                  context_window: 216_000,
-                  input_context_window: 200_000,
-                  output_context_window: 16_000,
-                  max_tokens: 0,
-                },
-              },
+              thirdParty,
               {
                 // 也兼容参数摊平在顶层，且缺 context_window 时靠参数表兜底。
                 model_id: 'flat-model',
@@ -775,6 +874,8 @@ describe('fetchModels', () => {
     expect(byId.get('6237543e00000000000000000000abcd')?.maxTokens).toBe(16_000)
     expect(byId.get('6237543e00000000000000000000abcd')?.contextWindow).toBe(216_000)
     expect(byId.get('6237543e00000000000000000000abcd')?.contextWindowKnown).toBe(true)
+    expect(byId.get('6237543e00000000000000000000abcd')?.upstream).toEqual(thirdParty)
+    expect(byId.get('6237543e00000000000000000000abcd')?.upstreamSource).toBe('thirdparty')
     expect(byId.get('flat-model')?.maxTokens).toBe(4_000)
   })
 
@@ -933,6 +1034,7 @@ describe('refreshCatalog 的显示名', () => {
   function oneAccountStore() {
     return {
       ids: async () => ['acct'],
+      modelSnapshotScope: async () => ['acct'],
       pausedIds: async () => [],
       pinnedIds: async () => [],
       list: async () => [{ id: 'acct', label: 'acct' }],
@@ -957,6 +1059,7 @@ describe('refreshCatalog 的显示名', () => {
     expect(byId.get('deepseek-v4-flash-0731')?.name).toBe('DeepSeek-V4-Flash · x0.00 · 福利')
     expect(byId.get('glm-5.3-flash')?.name).toBe('glm-5.3-flash · x0.00 · 福利')
     expect(byId.get('GLM-5.2')?.name).toBe('GLM-5.2 · x0.70')
+    expect(byId.get('GLM-5.2')?.nightDiscount).toBe(true)
     expect(byId.get('glm-5.2-sft-harmony')?.name).toBe('GLM-5.2-ArkTS-SPARK · x0.70')
     // 上游没给 credit 的保持原名，不硬编 x1.00。
     expect(byId.get('Qwen3-VL-235B')?.name).toBe('Qwen3-VL-235B')

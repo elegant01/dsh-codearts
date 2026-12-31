@@ -26,6 +26,8 @@ const QUEUE_PATH = '/api/codearts/queue'
 const STATUS_INTERVAL_MS = 60_000
 /** 排队位置变得快，又只读本机缓存，5 秒一次足够。 */
 const QUEUE_INTERVAL_MS = 5_000
+/** 限流倒计时只改浏览器里的派生秒数，不额外请求状态接口。 */
+const RATE_LIMIT_TICK_MS = 1_000
 const MAX_POLL_INTERVAL_MS = 5 * 60_000
 
 type PollResult = 'ok' | 'backoff'
@@ -71,6 +73,10 @@ export interface LiveSnapshot {
   accounts: readonly LiveAccountRow[]
   /** 没有排队时为 null。 */
   queue: LiveQueue | null
+  /** 全账号上游冷却的最近绝对恢复时刻（epoch ms）；没有限流提示时为 null。 */
+  rateLimitRetryAt: number | null
+  /** 由绝对恢复时刻和当前时间现算的剩余秒数；到期或不可提示时为 null。 */
+  rateLimitWaitSeconds: number | null
 }
 
 const EMPTY: LiveSnapshot = {
@@ -78,6 +84,8 @@ const EMPTY: LiveSnapshot = {
   status: 'unknown',
   accounts: [],
   queue: null,
+  rateLimitRetryAt: null,
+  rateLimitWaitSeconds: null,
 }
 
 let snapshot: LiveSnapshot = EMPTY
@@ -97,7 +105,9 @@ export function subscribeLive(listener: () => void): () => void {
 
 /** 当前会话的 provider 是不是 codearts；由底部积分条在渲染时写入。 */
 export function setLiveActiveProvider(active: boolean): void {
+  if (activeProvider === active) return
   activeProvider = active
+  notify()
 }
 
 export function liveActiveProvider(): boolean {
@@ -110,9 +120,15 @@ function publish(patch: Partial<LiveSnapshot>): void {
     next.loaded === snapshot.loaded
     && next.status === snapshot.status
     && next.queue === snapshot.queue
+    && next.rateLimitRetryAt === snapshot.rateLimitRetryAt
+    && next.rateLimitWaitSeconds === snapshot.rateLimitWaitSeconds
     && sameAccounts(next.accounts, snapshot.accounts)
   ) return
   snapshot = next
+  notify()
+}
+
+function notify(): void {
   for (const listener of [...listeners]) {
     try {
       listener()
@@ -157,19 +173,42 @@ function rowsOf(data: CodeArtsWebStatus): LiveAccountRow[] {
   })
 }
 
+/** 每次都从绝对截止时刻重算，不用上一秒的显示值递减，避免定时器漂移累积。 */
+export function rateLimitSecondsAt(retryAt: number | null, now = Date.now()): number | null {
+  if (retryAt === null || !Number.isFinite(retryAt)) return null
+  const seconds = Math.ceil((retryAt - now) / 1000)
+  return seconds > 0 ? seconds : null
+}
+
+function clearRateLimit(): void {
+  publish({ rateLimitRetryAt: null, rateLimitWaitSeconds: null })
+}
+
 async function loadStatus(): Promise<PollResult> {
   try {
     const res = await fetch(STATUS_PATH)
-    if (res.status === 403) return 'backoff'
-    if (!res.ok) return 'ok'
+    if (res.status === 403) {
+      clearRateLimit()
+      return 'backoff'
+    }
+    if (!res.ok) {
+      clearRateLimit()
+      return 'ok'
+    }
     const data = await res.json() as CodeArtsWebStatus
+    const retryAt = typeof data.rateLimitRetryAt === 'number' && Number.isFinite(data.rateLimitRetryAt)
+      ? data.rateLimitRetryAt
+      : null
     publish({
       loaded: true,
       status: data.status,
       accounts: rowsOf(data),
+      rateLimitRetryAt: retryAt,
+      rateLimitWaitSeconds: rateLimitSecondsAt(retryAt),
     })
   } catch {
-    // 本机路由暂时打不通（宿主重启中）：保留上一份快照，不清空界面。
+    // 登录/积分等旧快照仍可保留；有时效的限流提示不能在一次失败后永久挂着。
+    clearRateLimit()
   }
   return 'ok'
 }
@@ -199,8 +238,17 @@ async function loadQueue(): Promise<PollResult> {
 export function startLive(): () => void {
   const stopStatus = startPolling(loadStatus, STATUS_INTERVAL_MS)
   const stopQueue = startPolling(loadQueue, QUEUE_INTERVAL_MS)
+  const rateLimitTimer = window.setInterval(() => {
+    const retryAt = snapshot.rateLimitRetryAt
+    const seconds = rateLimitSecondsAt(retryAt)
+    publish({
+      rateLimitRetryAt: seconds === null ? null : retryAt,
+      rateLimitWaitSeconds: seconds,
+    })
+  }, RATE_LIMIT_TICK_MS)
   return () => {
     stopStatus()
     stopQueue()
+    window.clearInterval(rateLimitTimer)
   }
 }

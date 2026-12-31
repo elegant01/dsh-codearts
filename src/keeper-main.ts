@@ -33,24 +33,15 @@ import {
   writeKeeperState,
   type CodeArtsKeeperState,
 } from './keeper.ts'
-import { readAccountDocument, writeJsonAtomic, codeartsAccountsPath } from './auth.ts'
-import { refreshToken, defaultLoginConfig, OAuthTokenError } from './oauth.ts'
-import { refreshLockPath, withRefreshLock } from './refresh-lock.ts'
+import { readAccountDocument, codeartsAccountsPath } from './auth.ts'
+import { refreshKeeperAccount } from './keeper-refresh.ts'
+import { refreshLockPath } from './refresh-lock.ts'
 
 /** 单次续期的预算：慢请求不能把整轮堵死。 */
 const REFRESH_TIMEOUT_MS = 30_000
 
 /** 距过期不足这么久就续（与服务端插件保持一致）。 */
 const REFRESH_SKEW_MS = 30 * 60 * 1000
-
-/**
- * `STS5.1806` 连续撞上几次才判死（与 `auth.ts` 的 `REFRESH_USED_MAX_STREAK` 对齐）。
- *
- * 这个码只说明「这个 refresh_token 已经被用掉了」，最常见的原因是插件刚刚先刷了
- * 一次。磁盘上若已经有新令牌，重读就行；磁盘还没更新（对方正在写）时也会撞上，
- * 那更不能判死 —— 下一轮就恢复正常了。
- */
-const USED_MAX_STREAK = 3
 
 /** 睡眠看门狗的检查间隔：机器醒过来最多 30 秒就会补跑一轮。 */
 const SLEEP_WATCHDOG_MS = 30_000
@@ -106,6 +97,7 @@ const usedStreak = new Map<string, number>()
 
 async function tick(state: CodeArtsKeeperState): Promise<void> {
   const accountsPath = codeartsAccountsPath(home)
+  const lockPath = refreshLockPath(dirname(accountsPath))
   const doc = await readAccountDocument(accountsPath)
   if (doc === undefined) {
     state.lastPass = { at: Date.now(), checked: 0, refreshed: 0, needsLogin: [] }
@@ -114,7 +106,6 @@ async function tick(state: CodeArtsKeeperState): Promise<void> {
   const needsLogin: string[] = []
   let refreshed = 0
   let checked = 0
-  let dirty = false
 
   for (const id of doc.order) {
     const cred = doc.accounts[id]
@@ -123,97 +114,46 @@ async function tick(state: CodeArtsKeeperState): Promise<void> {
       needsLogin.push(id)
       continue
     }
-    // 没有续期材料就不是这个进程能救的（比如手工粘贴的裸 token）。
     if (!cred.refreshToken || !cred.dpopPrivateKey || !cred.clientId) continue
     const exp = cred.expiration ? Date.parse(cred.expiration) : NaN
-    // 过期时间读不出来就别乱刷：宁可等 DSH 那边真正要用的时候走 invalid_iam_token 兜底。
-    if (Number.isNaN(exp)) continue
-    // 还没进续期窗口：跳过。refresh_token 一次性，多余的刷新只会多一次失败风险。
-    if (exp - Date.now() >= REFRESH_SKEW_MS) continue
+    if (Number.isNaN(exp) || exp - Date.now() >= REFRESH_SKEW_MS) continue
 
     checked += 1
-    // 上面已确认三样续期材料都在，收窄类型给闭包用。
-    const refreshTokenValue = cred.refreshToken
-    const clientIdValue = cred.clientId
-    const dpopPrivateKeyValue = cred.dpopPrivateKey
-    if (refreshTokenValue === undefined || clientIdValue === undefined || dpopPrivateKeyValue === undefined) continue
-    // 和插件抢同一把锁：refresh_token 一次性，两边同时刷必有一方拿到已作废的值。
-    // 拿不到锁说明插件正在刷，这一轮跳过就好 —— 它写回之后下一轮我们能读到新令牌。
-    const locked = await withRefreshLock(
-      refreshLockPath(dirname(accountsPath)),
-      () => refreshToken(defaultLoginConfig(), {
-        userId: cred.userId ?? '',
-        userName: cred.userName ?? '',
-        domainId: '',
-        securityToken: cred.token,
-        accessKeyId: cred.accessKeyId ?? '',
-        secretAccessKey: cred.secretAccessKey ?? '',
-        expiration: cred.expiration ?? '',
-        refreshToken: refreshTokenValue,
-        clientId: clientIdValue,
-        dpopPrivateKey: dpopPrivateKeyValue,
-      }),
-      { onBusy: () => log(`refresh SKIPPED ${id.slice(0, 12)} (plugin holds the refresh lock)`) },
-    )
-    if (locked === undefined) continue
-    try {
-      const next = locked
-      usedStreak.delete(id)
-      doc.accounts[id] = {
-        ...cred,
-        token: next.securityToken,
-        accessKeyId: next.accessKeyId,
-        secretAccessKey: next.secretAccessKey,
-        refreshToken: next.refreshToken === '' ? cred.refreshToken : next.refreshToken,
-        dpopPrivateKey: next.dpopPrivateKey,
-        clientId: next.clientId,
-        expiration: next.expiration,
-        storedAt: Date.now(),
-        stale: false,
-      }
-      dirty = true
+    const outcome = await refreshKeeperAccount({
+      accountsPath,
+      lockPath,
+      id,
+      expected: cred,
+      usedStreak,
+    })
+    if (outcome.status === 'busy') {
+      log(`refresh skipped for ${id.slice(0, 12)}: document lock busy`)
+      continue
+    }
+    if (outcome.status === 'superseded') {
+      log(`refresh skipped for ${id.slice(0, 12)}: credential generation changed`)
+      continue
+    }
+    if (outcome.status === 'refreshed') {
       refreshed += 1
-      log(`refreshed ${id.slice(0, 12)} → expires ${next.expiration}`)
-    } catch (error: unknown) {
-      // refresh token 一次性：插件那边先刷了，我们手里的就是「已用掉」。重读一次
-      // 文档看有没有更新的令牌；有就留到下一轮，别把刚写好的新令牌判死。
-      const used = error instanceof OAuthTokenError && error.refreshTokenUsed
-      let markStale = false
-      if (used) {
-        const fresh = await readAccountDocument(accountsPath)
-        const advanced = fresh !== undefined && fresh.accounts[id]?.refreshToken !== undefined
-          && fresh.accounts[id]?.refreshToken !== cred.refreshToken
-        const streak = (usedStreak.get(id) ?? 0) + 1
-        usedStreak.set(id, streak)
-        // 早先这里「磁盘没有更新的令牌」就直接判死，正是 2026-11-18 00:06 两个账号
-        // 同时失效的直接原因：插件正在刷、还没写回磁盘的那一小会儿，守护进程读到的
-        // 还是旧令牌，于是把两个号一起标成了需要重新登录。现在只有连续撞满
-        // USED_MAX_STREAK 轮才认账。
-        markStale = !advanced && streak >= USED_MAX_STREAK
-        log(`refresh SKIPPED ${id.slice(0, 12)} (refresh token already used${advanced ? ', newer token on disk' : ''}, streak ${streak}/${USED_MAX_STREAK})`)
-      } else {
-        usedStreak.delete(id)
-        // 只有 invalid_grant 这一类才把号判死。网络/超时/5xx/429 留到下一轮（20 分钟）
-        // 再试 —— 任何失败就写 stale 会让一次网络抖动变成「必须重新登录」（issue #8）。
-        markStale = error instanceof OAuthTokenError && error.permanent
-      }
-      if (markStale) {
-        doc.accounts[id] = { ...cred, stale: true }
-        dirty = true
-        needsLogin.push(id)
-      }
-      const reason = error instanceof OAuthTokenError
-        ? `HTTP ${error.status} ${error.body.slice(0, 200)}`
-        : error instanceof Error ? error.message : String(error)
-      log(`refresh FAILED ${id.slice(0, 12)} (${markStale ? 'permanent, marked stale' : 'transient, retry next pass'}): ${reason}`)
+      log(`refreshed ${id.slice(0, 12)} → expires ${outcome.token.expiration}`)
+      continue
+    }
+
+    if (outcome.status === 'stale') needsLogin.push(id)
+    const failure = outcome.failure
+    const reason = failure instanceof Error ? failure.message : String(failure)
+    if (failure && typeof failure === 'object' && 'status' in failure && 'body' in failure) {
+      const oauthFailure = failure as { status: unknown; body: unknown }
+      log(`refresh FAILED ${id.slice(0, 12)} (${outcome.status === 'stale' ? 'permanent or used streak exhausted, marked stale' : 'transient'}): HTTP ${String(oauthFailure.status)} ${String(oauthFailure.body).slice(0, 200)}`)
+    } else {
+      log(`refresh FAILED ${id.slice(0, 12)} (${outcome.status === 'stale' ? 'permanent, marked stale' : 'transient'}): ${reason}`)
+    }
+    if (outcome.used) {
+      log(`refresh token already used for ${id.slice(0, 12)}, streak ${outcome.streak}/3`)
     }
   }
 
-  if (dirty) {
-    // 整份写回：DSH 可能刚也在写同一个文件，这里读-改-写的时间窗很窄，且两侧都走
-    // 同一个原子写（writeJsonAtomic），最坏情况是某一方的改动被下一次读到补齐。
-    await writeJsonAtomic(accountsPath, doc)
-  }
   state.lastPass = { at: Date.now(), checked, refreshed, needsLogin }
   if (refreshed > 0 || needsLogin.length > 0) {
     log(`pass done: checked=${checked} refreshed=${refreshed} needsLogin=${needsLogin.length}`)

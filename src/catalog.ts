@@ -17,6 +17,8 @@
  * @module dsh-codearts/catalog
  */
 
+export type CodeArtsModelUpstreamSource = 'builtin' | 'benefit' | 'agent' | 'thirdparty'
+
 /** One model the adapter exposes to DSH. */
 export interface CodeArtsModelThinking {
   /** 上游提供的思考强度（`thinking-variants` 的 `strengths`，如 `['high','max']`）。 */
@@ -69,6 +71,8 @@ export interface CodeArtsModelInfo {
    * 来自模型发现；福利模型由展示层强制成 `x0.00`，不依赖上游是否给 credit。
    */
   ratio?: string
+  /** 是否存在比 `default` 严格更低的时段倍率；只表示存在优惠，不代表当前生效。 */
+  nightDiscount?: boolean
   /**
    * 该模型走限时福利（免费套餐）路由。
    *
@@ -76,6 +80,10 @@ export interface CodeArtsModelInfo {
    * 到底有没有它。种子里那份静态名单只是冷启动兜底（见 `isBenefitModel`）。
    */
   benefit?: boolean
+  /** 单一路发现的原始模型记录，只在当前进程内使用，不随快照落盘。 */
+  upstream?: Record<string, unknown>
+  /** `upstream` 来自哪一路发现响应。 */
+  upstreamSource?: CodeArtsModelUpstreamSource
 }
 
 /**
@@ -170,6 +178,7 @@ export function catalogSignature(models: readonly CodeArtsModelInfo[]): string {
     model.maxTokens,
     model.supportsImages,
     model.ratio ?? '',
+    model.nightDiscount === true,
     model.benefit === true,
     model.thinking?.strengths.join(',') ?? '',
     model.thinking?.default ?? '',
@@ -365,6 +374,8 @@ function richerModel(current: CodeArtsModelInfo, next: CodeArtsModelInfo): CodeA
   const drop = keep === next ? current : next
   const ratio = keep.ratio ?? drop.ratio
   const thinking = keep.thinking ?? drop.thinking
+  const upstream = keep.upstream ?? drop.upstream
+  const upstreamSource = keep.upstream !== undefined ? keep.upstreamSource : drop.upstreamSource
   // 上下文窗口取自哪一条，「上游真给的」标记就跟着哪一条，两者不能分家。
   const ctxFrom = keep.contextWindow > 0 ? keep : drop
   const merged: CodeArtsModelInfo = {
@@ -375,7 +386,10 @@ function richerModel(current: CodeArtsModelInfo, next: CodeArtsModelInfo): CodeA
     maxTokens: keep.maxTokens > 0 ? keep.maxTokens : drop.maxTokens,
     supportsImages: keep.supportsImages || drop.supportsImages,
     ...(ratio === undefined ? {} : { ratio }),
+    ...(keep.nightDiscount === true || drop.nightDiscount === true ? { nightDiscount: true } : {}),
     ...(thinking === undefined ? {} : { thinking }),
+    ...(upstream === undefined ? {} : { upstream }),
+    ...(upstreamSource === undefined ? {} : { upstreamSource }),
     ...(benefit ? { benefit: true } : {}),
   }
   if (ctxFrom.contextWindowKnown === true) merged.contextWindowKnown = true
@@ -543,7 +557,10 @@ export function backfillParams(
       supportsImages: current.supportsImages || fallback.supportsImages,
       // 倍率只来自发现：参数表里的占位条目没有 ratio，绝不能拿它当兜底。
       ...(current.ratio === undefined ? {} : { ratio: current.ratio }),
+      ...(current.nightDiscount === true ? { nightDiscount: true } : {}),
       ...(current.thinking === undefined ? {} : { thinking: current.thinking }),
+      ...(current.upstream === undefined ? {} : { upstream: current.upstream }),
+      ...(current.upstreamSource === undefined ? {} : { upstreamSource: current.upstreamSource }),
       ...(current.benefit === true ? { benefit: true } : {}),
     })
   }

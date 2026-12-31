@@ -15,6 +15,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { refreshToken, defaultLoginConfig, OAuthTokenError, type OAuthToken } from './oauth.ts'
 import { refreshLockPath, withRefreshLock } from './refresh-lock.ts'
+import { clearTransportSessionKeys } from './transport-security.ts'
 import type { CallerIdentity } from './upstream.ts'
 
 /** 福利领取的上限；失败无所谓，卡住登录才是问题。 */
@@ -28,7 +29,8 @@ function newerCredential(a: CodeArtsCredential, b: CodeArtsCredential): CodeArts
 }
 
 /** 持久化的完整凭证。 */
-export interface CodeArtsCredential {  /** STS security_token（聊天鉴权 + AK/SK 签名时的 X-Security-Token）。 */
+export interface CodeArtsCredential {
+  /** STS security_token（聊天鉴权 + AK/SK 签名时的 X-Security-Token）。 */
   token: string
   /** 临时 AK/SK（HMAC 签名用）。手动粘贴场景可能为空。 */
   accessKeyId?: string
@@ -128,6 +130,8 @@ export async function clearCredential(path: string): Promise<void> {
 }
 
 export interface ResolvedCredential {
+  /** 本地账号 id，仅用于清理对应会话密钥；不含凭证材料。 */
+  accountId?: string
   token: string
   accessKeyId?: string
   secretAccessKey?: string
@@ -310,6 +314,7 @@ export class CodeArtsCredentialStore {
   async clear(): Promise<void> {
     this.invalidateInflight()
     this._current = undefined
+    clearTransportSessionKeys()
     await clearCredential(this._path)
   }
 
@@ -445,12 +450,29 @@ export function makeSharedSecret(): string {
  */
 export const MANUAL_ACCOUNT_ID = 'manual'
 
+/** 设置界面输入并本地落盘的 AK/SK 凭证（与 OAuth 账号共存，各自按启用开关参与轮转）。 */
+export interface CodeArtsAkskCredential {
+  accessKeyId: string
+  secretAccessKey: string
+  /** 可选：临时 STS security token（配合临时 AK/SK）。 */
+  securityToken?: string
+  label?: string
+  storedAt?: number
+  paused?: boolean
+  pinned?: boolean
+}
+
+/** AK/SK 生效时在账号池中使用的虚拟账号 id。 */
+export const AKSK_ACCOUNT_ID = 'aksk'
+
 /** 账号集合文档（`.codearts-accounts.json`）。 */
 export interface CodeArtsAccountDocument {
   version: 1
   /** 展示顺序。 */
   order: string[]
   accounts: Record<string, CodeArtsCredential>
+  /** 设置界面输入的 AK/SK；与 OAuth 账号共存参与轮转。 */
+  aksk?: CodeArtsAkskCredential
 }
 
 export interface CodeArtsAccountSummary {
@@ -467,6 +489,54 @@ export interface CodeArtsAccountSummary {
   paused: boolean
   /** 用户置顶（轮转优先）。 */
   pinned: boolean
+  /** 凭证来源（oauth / aksk / manual）。 */
+  source?: 'oauth' | 'aksk' | 'manual'
+}
+
+/** 是否 OAuth 凭证（用于账号来源与启用模式的判定）。 */
+export function isOAuthCredential(cred: CodeArtsCredential): boolean {
+  return (typeof cred.refreshToken === 'string' && cred.refreshToken !== '')
+    || cred.dpopPrivateKey !== undefined
+    || (typeof cred.clientId === 'string' && cred.clientId !== '')
+}
+
+/** 只显示 AK 的首尾，SK 永不返回。 */
+export function maskedAccessKeyId(accessKeyId: string): string {
+  const value = accessKeyId.trim()
+  if (value.length <= 6) return '****'
+  return `${value.slice(0, 4)}****${value.slice(-2)}`
+}
+
+function isOAuthAccount(id: string, cred: CodeArtsCredential): boolean {
+  return id !== MANUAL_ACCOUNT_ID && isOAuthCredential(cred)
+}
+
+function akskCredential(aksk: CodeArtsAkskCredential): CodeArtsCredential {
+  return {
+    token: aksk.securityToken ?? '',
+    accessKeyId: aksk.accessKeyId,
+    secretAccessKey: aksk.secretAccessKey,
+    ...(aksk.label === undefined ? {} : { label: aksk.label }),
+    ...(aksk.storedAt === undefined ? {} : { storedAt: aksk.storedAt }),
+    ...(aksk.paused === true ? { paused: true } : {}),
+    ...(aksk.pinned === true ? { pinned: true } : {}),
+  }
+}
+
+function summarizeAksk(aksk: CodeArtsAkskCredential): CodeArtsAccountSummary {
+  const label = typeof aksk.label === 'string' && aksk.label.trim() !== ''
+    ? aksk.label.trim()
+    : maskedAccessKeyId(aksk.accessKeyId)
+  return {
+    id: AKSK_ACCOUNT_ID,
+    label,
+    ...(aksk.storedAt === undefined ? {} : { storedAt: aksk.storedAt }),
+    stale: false,
+    signable: true,
+    paused: aksk.paused === true,
+    pinned: aksk.pinned === true,
+    source: 'aksk',
+  }
 }
 
 export function codeartsAccountsPath(home?: string): string {
@@ -532,6 +602,7 @@ export function summarizeAccount(id: string, cred: CodeArtsCredential): CodeArts
       typeof cred.secretAccessKey === 'string' && cred.secretAccessKey !== '',
     paused: cred.paused === true,
     pinned: cred.pinned === true,
+    source: isOAuthAccount(id, cred) ? 'oauth' : 'manual',
   }
 }
 
@@ -549,10 +620,16 @@ class AccountSlot {
   private _gen = 0
   // 不用 TS 参数属性（constructor(private x)）：本项目的探针脚本用
   // `node --experimental-strip-types` 直接跑源码，那个模式不支持参数属性。
-  private readonly persist: (cred: CodeArtsCredential) => Promise<void>
+  private readonly persist: (
+    cred: CodeArtsCredential,
+    expected: CodeArtsCredential,
+    lockHeld?: boolean,
+  ) => Promise<boolean>
+  private readonly runExclusive: <T>(
+    expected: CodeArtsCredential,
+    fn: (current: CodeArtsCredential, changed: boolean) => Promise<T>,
+  ) => Promise<T | undefined>
   private readonly log?: (message: string) => void
-  /** 跨进程续期锁的路径（由 store 注入；单凭证时代用默认目录）。 */
-  private readonly lockPath: string
   /** 瞬时失败后的冷却：这之前不再拿 refresh_token 去撞上游。 */
   private _refreshBlockedUntil = 0
   /** 最近一次续期失败的类型，供 store 判断要不要「重读磁盘再试一次」。 */
@@ -562,14 +639,21 @@ class AccountSlot {
 
   constructor(
     cred: CodeArtsCredential,
-    persist: (cred: CodeArtsCredential) => Promise<void>,
+    persist: (
+      cred: CodeArtsCredential,
+      expected: CodeArtsCredential,
+      lockHeld?: boolean,
+    ) => Promise<boolean>,
+    runExclusive: <T>(
+      expected: CodeArtsCredential,
+      fn: (current: CodeArtsCredential, changed: boolean) => Promise<T>,
+    ) => Promise<T | undefined>,
     log?: (message: string) => void,
-    lockPath?: string,
   ) {
     this._cred = cred
     this.persist = persist
+    this.runExclusive = runExclusive
     this.log = log
-    this.lockPath = lockPath ?? refreshLockPath(dirname(codeartsAccountsPath()))
   }
 
   get credential(): CodeArtsCredential {
@@ -593,11 +677,12 @@ class AccountSlot {
     return this._lastFailure === 'used' && this._usedStreak >= REFRESH_USED_MAX_STREAK
   }
 
-  /** 把这份凭证标成 stale 并落库（store 在「令牌被别人用掉且磁盘也没有更新」时调）。 */
+  /** 把这份凭证标成 stale 并落库；提交时仍校验开始续期前的代际。 */
   async markStale(): Promise<void> {
     if (this._cred.stale === true) return
-    this._cred = { ...this._cred, stale: true }
-    await this.persist(this._cred)
+    const expected = this._cred
+    const next = { ...expected, stale: true }
+    if (await this.persist(next, expected)) this._cred = next
   }
 
   /** 账号被替换或删除：作废在飞的刷新，别让它回头写回旧值。 */
@@ -616,7 +701,7 @@ class AccountSlot {
     const soon = Number.isNaN(exp) ? false : exp - Date.now() < REFRESH_SKEW_MS
     if (!soon) return cred
     if (Date.now() < this._refreshBlockedUntil) return cred
-    await this.runRefresh(cred)
+    await this.runRefresh(cred, 'scheduled')
     return this._cred
   }
 
@@ -636,7 +721,7 @@ class AccountSlot {
     if (cred.stale === true) return undefined
     if (!cred.refreshToken || !cred.dpopPrivateKey || !cred.clientId) return undefined
     if (Date.now() < this._refreshBlockedUntil) return undefined
-    const outcome = await this.runRefresh(cred)
+    const outcome = await this.runRefresh(cred, 'force')
     return outcome.ok ? outcome.cred : undefined
   }
 
@@ -649,64 +734,70 @@ class AccountSlot {
    */
   async verifyStale(): Promise<boolean> {
     const cred = this._cred
-    if (this._cred.stale === true) {
-      // 1.3.0 及以前任何一次续期失败（含网络抖动）都会永久落 stale；重新登录时会直接
-      // 换掉整个槽位，所以走到这里的 stale 基本都是误判 —— 给它一次机会。
-      // 真失效的话一轮只多一个请求，复验成功即自动复活。
-      //
-      // 直接走 refresh()，不经过 runRefresh：那把锁是跨进程的，同一进程里同步执行的
-      // 两段代码抢它会自己把自己挡住。进程内并发由 `_inflight` 单飞负责。
-      if (!cred.refreshToken || !cred.dpopPrivateKey || !cred.clientId) return false
-      if (Date.now() < this._refreshBlockedUntil) return false
-      const outcome = await this.refresh(cred, {
-        refreshToken: cred.refreshToken,
-        dpopPrivateKey: cred.dpopPrivateKey as NonNullable<CodeArtsCredential['dpopPrivateKey']>,
-        clientId: cred.clientId,
-      })
-      if (outcome.ok) this._cred = outcome.cred
-      return outcome.ok
-    }
     if (!cred.refreshToken || !cred.dpopPrivateKey || !cred.clientId) return false
     if (Date.now() < this._refreshBlockedUntil) return false
-    const outcome = await this.refresh(cred, {
-      refreshToken: cred.refreshToken,
-      dpopPrivateKey: cred.dpopPrivateKey as NonNullable<CodeArtsCredential['dpopPrivateKey']>,
-      clientId: cred.clientId,
-    })
-    if (outcome.ok) this._cred = outcome.cred
+    // stale 复验也是一次真正的 refresh_token 网络轮换，必须与 ensureFresh/forceRefresh
+    // 共用单飞和同一把跨进程锁，不能绕过 runRefresh 直接调用 refresh()。
+    const outcome = await this.runRefresh(cred, 'verify')
     return outcome.ok
   }
 
   /**
-   * 单飞执行一次续期，**并在跨进程文件锁里做**。
-   *
-   * 单飞只挡得住同一进程内的并发；守护进程（`keeper-main.ts`）是另一个进程，
-   * 它和我们各持一份同一个账号的 refresh_token，同时刷必然有一方撞上 `STS5.1806`。
-   * 锁保证「同一时刻只有一个进程拿 refresh_token 去撞上游」。拿不到锁（对方正在刷）
-   * 就当这一轮没轮到我们：不写 stale，只冷却一会儿等下一轮重读磁盘拿它写回的新令牌。
+   * 单飞执行一次续期。跨进程锁覆盖网络请求与最终提交，一次性 refresh_token
+   * 不会被另一个进程同时使用。拿不到锁时本轮直接跳过，不记失败、不累计
+   * usedStreak，也不写 stale；若等锁期间代际已变，则先采用锁内读到的最新凭证。
    */
-  private async runRefresh(cred: CodeArtsCredential): Promise<RefreshOutcome> {
-    const inflight = this._inflight ??= this.refreshLocked(cred).finally(() => {
+  private async runRefresh(
+    cred: CodeArtsCredential,
+    mode: 'scheduled' | 'force' | 'verify',
+  ): Promise<RefreshOutcome> {
+    const inflight = this._inflight ??= this.runExclusive(cred, async (current, changed) => {
+      if (changed) {
+        // 仍在本 slot 上继续，但这次 refresh() 必须绑定新代际；不能作废旧 inflight。
+        this._gen += 1
+        this._refreshBlockedUntil = 0
+        this._lastFailure = undefined
+        this._usedStreak = 0
+      }
+      this._cred = current
+
+      // force 的调用目的是换掉刚刚被上游拒绝的 token；等锁时若另一个写入方
+      // 已经换掉它，就直接采用新值，不能再无意义地烧一次 refresh_token。
+      if (mode === 'force' && changed
+        && (current.token !== cred.token || current.refreshToken !== cred.refreshToken)) {
+        return { ok: true as const, cred: current }
+      }
+      // stale 复验同理：另一进程已经复活时无需再刷。
+      if (mode === 'verify' && changed && current.stale !== true) {
+        return { ok: true as const, cred: current }
+      }
+      if (mode === 'scheduled') {
+        const exp = current.expiration ? Date.parse(current.expiration) : NaN
+        const soon = Number.isNaN(exp) ? false : exp - Date.now() < REFRESH_SKEW_MS
+        if (current.stale === true || !soon) return { ok: true as const, cred: current }
+      }
+      if (!current.refreshToken || !current.dpopPrivateKey || !current.clientId) {
+        return {
+          ok: false as const,
+          cred: current,
+          permanent: false,
+          reason: 'latest credential has no refresh materials',
+        }
+      }
+      return this.refresh(current, {
+        refreshToken: current.refreshToken,
+        dpopPrivateKey: current.dpopPrivateKey,
+        clientId: current.clientId,
+      })
+    }).then(outcome => outcome ?? {
+      ok: false as const,
+      cred: this._cred,
+      permanent: false,
+      reason: 'refresh lock busy or credential superseded',
+    }).finally(() => {
       this._inflight = undefined
     })
     return inflight
-  }
-
-  private async refreshLocked(cred: CodeArtsCredential): Promise<RefreshOutcome> {
-    const outcome = await withRefreshLock(this.lockPath, () => this.refresh(cred, {
-      refreshToken: cred.refreshToken ?? '',
-      dpopPrivateKey: cred.dpopPrivateKey as NonNullable<CodeArtsCredential['dpopPrivateKey']>,
-      clientId: cred.clientId ?? '',
-    }), {
-      onBusy: () => {
-        this._refreshBlockedUntil = Date.now() + REFRESH_TRANSIENT_BLOCK_MS
-        this.log?.(`[dsh-codearts] refresh ${cred.label ?? 'account'} skipped: another process holds the refresh lock, will reload from disk`)
-      },
-    })
-    if (outcome !== undefined) return outcome
-    // 没拿到锁 ≠ 凭证坏了。只冷却，别落 stale、别写盘。
-    this._refreshBlockedUntil = Date.now() + REFRESH_TRANSIENT_BLOCK_MS
-    return { ok: false, cred: this._cred, permanent: false, reason: 'refresh lock busy' }
   }
 
   private async refresh(cred: CodeArtsCredential, mat: RefreshMaterials): Promise<RefreshOutcome> {
@@ -733,8 +824,10 @@ class AccountSlot {
         this._refreshBlockedUntil = 0
         this._lastFailure = undefined
         this._usedStreak = 0
-        if (!stillCurrent()) return { ok: true, cred: next }
-        await this.persist(next)
+        if (!stillCurrent()) return { ok: false, cred: this._cred, permanent: false, reason: 'credential changed while refreshing' }
+        if (!await this.persist(next, cred, true)) {
+          return { ok: false, cred: this._cred, permanent: false, reason: 'credential changed while refreshing' }
+        }
         this._cred = next
         await claimIfPossible(next)
         return { ok: true, cred: next }
@@ -769,7 +862,6 @@ class AccountSlot {
     if (permanent) {
       // 只有 invalid_grant 这一类才把账号判死：落 stale 让卡片提示重新登录。
       this._lastFailure = 'permanent'
-      cred.stale = true
     } else {
       // 网络/超时/5xx/429：凭证本身没坏，绝不能落 stale（issue #8 的根因）。
       this._lastFailure = 'transient'
@@ -777,15 +869,17 @@ class AccountSlot {
     }
     this.log?.(`[dsh-codearts] refresh ${cred.label ?? 'account'} failed (${used ? 'refresh token already used elsewhere, will reload from disk' : permanent ? 'permanent, marked stale' : `transient, retry in ${Math.round(REFRESH_TRANSIENT_BLOCK_MS / 1000)}s`}): ${reason}`)
     if (!stillCurrent()) return { ok: false, cred: this._cred, permanent, reason }
-    this._cred = cred
     if (permanent) {
+      const stale = { ...cred, stale: true }
       try {
-        await this.persist(cred)
+        if (await this.persist(stale, cred, true)) this._cred = stale
       } catch {
-        // 落库失败也不阻断，内存里已标记。
+        // 落库失败也不阻断；磁盘未被旧代际覆盖。
       }
+    } else {
+      this._cred = cred
     }
-    return { ok: false, cred, permanent, reason }
+    return { ok: false, cred: this._cred, permanent, reason }
   }
 }
 
@@ -795,6 +889,23 @@ class AccountSlot {
  * 导出给守护进程（`keeper-main.ts`）用：它跑在 DSH 之外的独立进程里，只做「读文档 →
  * 续期 → 写回」这一件事，不需要 `CodeArtsAccountStore` 那套槽位/冷却/单飞状态。
  */
+function parseAkskCredential(value: unknown): CodeArtsAkskCredential | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const accessKeyId = typeof record.accessKeyId === 'string' ? record.accessKeyId.trim() : ''
+  const secretAccessKey = typeof record.secretAccessKey === 'string' ? record.secretAccessKey.trim() : ''
+  if (accessKeyId === '' || secretAccessKey === '') return undefined
+  const out: CodeArtsAkskCredential = { accessKeyId, secretAccessKey }
+  if (typeof record.securityToken === 'string' && record.securityToken.trim() !== '') {
+    out.securityToken = record.securityToken.trim()
+  }
+  if (typeof record.label === 'string' && record.label.trim() !== '') out.label = record.label.trim()
+  if (typeof record.storedAt === 'number' && Number.isFinite(record.storedAt)) out.storedAt = record.storedAt
+  if (record.paused === true) out.paused = true
+  if (record.pinned === true) out.pinned = true
+  return out
+}
+
 export async function readAccountDocument(path: string): Promise<CodeArtsAccountDocument | undefined> {
   try {
     const parsed = JSON.parse(await readFile(path, 'utf8')) as Partial<CodeArtsAccountDocument>
@@ -805,10 +916,33 @@ export async function readAccountDocument(path: string): Promise<CodeArtsAccount
       : []
     // 防御：文档里存在但不在 order 中的账号也要列出来。
     for (const id of Object.keys(accounts)) if (!order.includes(id)) order.push(id)
-    return { version: 1, order, accounts }
+    const aksk = parseAkskCredential(parsed.aksk)
+    return { version: 1, order, accounts, ...(aksk === undefined ? {} : { aksk }) }
   } catch {
     return undefined
   }
+}
+
+function emptyAccountDocument(): CodeArtsAccountDocument {
+  return { version: 1, order: [], accounts: {} }
+}
+
+/** 续期结果只能覆盖自己开始时的那一代；暂停等展示字段不参与代际判断。 */
+function sameCredentialGeneration(a: CodeArtsCredential | undefined, b: CodeArtsCredential): boolean {
+  return a !== undefined
+    && a.token === b.token
+    && a.refreshToken === b.refreshToken
+    && a.accessKeyId === b.accessKeyId
+    && a.secretAccessKey === b.secretAccessKey
+    && a.expiration === b.expiration
+    && a.storedAt === b.storedAt
+    && a.userId === b.userId
+    && a.userName === b.userName
+    && a.domainId === b.domainId
+}
+
+function sameCredential(a: CodeArtsCredential, b: CodeArtsCredential): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
 }
 
 /** 多账号凭证存储：一个账号一份槽位，共用一个文档文件。 */
@@ -816,8 +950,6 @@ export class CodeArtsAccountStore {
   private _doc: CodeArtsAccountDocument | undefined
   private _slots = new Map<string, AccountSlot>()
   private _loading: Promise<void> | undefined
-  /** 落库串行化：多个账号的续期可能同时想写同一个文档。 */
-  private _writeChain: Promise<void> = Promise.resolve()
 
   private readonly path: string
   /** 旧版单凭证文件；新文档不存在时把它收编成第一个账号。 */
@@ -831,13 +963,7 @@ export class CodeArtsAccountStore {
     this.log = options.log
   }
 
-  /**
-   * 所有槽位共用的跨进程续期锁（与守护进程同一个文件）。
-   *
-   * 注意是**整个文档一把锁**，不是每个账号一把：`AccountSlot` 是先刷后整份写回的，
-   * 两个账号同时在刷会让后写的那次把前一个刚轮换出来的 refresh_token 覆盖掉。
-   * 一把锁的代价只是多账号时串行几秒，换来的是不可能互相踩。
-   */
+  /** 插件、重新登录与 keeper 共用同一把文档锁。 */
   private slotLockPath(): string {
     return refreshLockPath(dirname(this.path))
   }
@@ -847,74 +973,250 @@ export class CodeArtsAccountStore {
     return this._loading
   }
 
+  /**
+   * 唯一的文档写入口：锁内读最新、改最新、原子写，再让内存槽位采用刚写入的文档。
+   * `write:false` 用于发现目标已变化时只采用磁盘新值，不做任何回写。
+   */
+  private async transact<T>(
+    change: (doc: CodeArtsAccountDocument) => { value: T; write?: boolean },
+    lockHeld = false,
+  ): Promise<T> {
+    const commit = async (): Promise<{ value: T }> => {
+      const latest = await readAccountDocument(this.path) ?? emptyAccountDocument()
+      const next = change(latest)
+      if (next.write !== false) await writeJsonAtomic(this.path, latest)
+      this.adopt(latest)
+      return { value: next.value }
+    }
+    // refresh() 已持有跨进程锁，最终提交必须显式复用该锁；再次 withRefreshLock
+    // 会等待自己持锁直到超时，形成重入死锁。
+    const result = lockHeld
+      ? await commit()
+      : await withRefreshLock(this.slotLockPath(), commit)
+    if (result === undefined) throw new Error('账号文档正在被另一个进程修改，请稍后重试')
+    return result.value
+  }
+
   private async load(): Promise<void> {
     const doc = await readAccountDocument(this.path)
     if (doc !== undefined) {
       this.adopt(doc)
       return
     }
-    // 迁移：把旧的单凭证文件收编成第一个账号。旧文件**保留不删**，随时可回滚。
+    // 迁移同样走文档锁，避免与另一个进程的首次初始化或登录写撞车。
     const legacy = await loadCredential(this.legacyPath)
-    const fresh: CodeArtsAccountDocument = { version: 1, order: [], accounts: {} }
-    if (legacy !== undefined) {
-      const id = accountIdOf(legacy)
-      fresh.order.push(id)
-      fresh.accounts[id] = legacy
+    if (legacy === undefined) {
+      this.adopt(emptyAccountDocument())
+      return
     }
-    this.adopt(fresh)
-    if (legacy !== undefined) await this.persistDoc()
+    await this.transact(latest => {
+      if (Object.keys(latest.accounts).length > 0 || latest.aksk !== undefined) {
+        return { value: undefined, write: false }
+      }
+      const id = accountIdOf(legacy)
+      latest.accounts[id] = legacy
+      if (!latest.order.includes(id)) latest.order.push(id)
+      return { value: undefined }
+    })
+  }
+
+  /**
+   * 一个账号的完整续期临界区：拿锁后先读最新并核对开始时的代际，再执行网络
+   * 刷新；最终 persist(..., true) 在同一临界区内重读、核验、写入并 adopt。
+   */
+  private refreshLockFor(id: string) {
+    return async <T>(
+      expected: CodeArtsCredential,
+      fn: (current: CodeArtsCredential, changed: boolean) => Promise<T>,
+    ): Promise<T | undefined> => withRefreshLock(this.slotLockPath(), async () => {
+      const latest = await readAccountDocument(this.path)
+      const current = latest?.accounts[id]
+      if (current === undefined) return undefined
+      const changed = !sameCredentialGeneration(current, expected)
+      const value = await fn(current, changed)
+      // fn 可能只做“采用最新代际”而不写盘，也可能已通过 persist(..., true)
+      // 写入并 adopt。再读当前文件统一收尾，两种情况都不会复活开始时的旧快照。
+      const after = await readAccountDocument(this.path)
+      if (after !== undefined) this.adopt(after)
+      return value
+    })
   }
 
   private adopt(doc: CodeArtsAccountDocument): void {
+    const previous = this._slots
     this._doc = doc
-    this._slots.clear()
-    const lockPath = this.slotLockPath()
+    this._slots = new Map()
+    for (const [id, slot] of previous) {
+      const next = doc.accounts[id]
+      if (next === undefined || !sameCredential(slot.credential, next)) slot.invalidate()
+    }
     for (const [id, cred] of Object.entries(doc.accounts)) {
-      this._slots.set(id, new AccountSlot(cred, this.persisterFor(id), this.log, lockPath))
+      const existing = previous.get(id)
+      if (existing !== undefined && sameCredential(existing.credential, cred)) {
+        this._slots.set(id, existing)
+      } else {
+        this._slots.set(id, new AccountSlot(cred, this.persisterFor(id), this.refreshLockFor(id), this.log))
+      }
     }
   }
 
-  private persisterFor(id: string): (cred: CodeArtsCredential) => Promise<void> {
-    return async (cred: CodeArtsCredential): Promise<void> => {
-      if (this._doc === undefined) return
-      this._doc.accounts[id] = cred
-      await this.persistDoc()
+  private persisterFor(id: string): (
+    cred: CodeArtsCredential,
+    expected: CodeArtsCredential,
+    lockHeld?: boolean,
+  ) => Promise<boolean> {
+    return async (cred, expected, lockHeld = false) => {
+      const written = await this.transact(latest => {
+        if (!sameCredentialGeneration(latest.accounts[id], expected)) {
+          return { value: false, write: false }
+        }
+        const current = latest.accounts[id] as CodeArtsCredential
+        latest.accounts[id] = {
+          ...cred,
+          // 暂停/置顶/身份可与网络刷新前后发生，不属于被刷新替换的 OAuth 材料。
+          // 即使 adoptIdentity 已补全 userId/userName/domainId，旧刷新也不能把它们抹掉。
+          ...(current.paused === undefined ? {} : { paused: current.paused }),
+          ...(current.pinned === undefined ? {} : { pinned: current.pinned }),
+          ...(current.userId === undefined ? {} : { userId: current.userId }),
+          ...(current.userName === undefined ? {} : { userName: current.userName }),
+          ...(current.domainId === undefined ? {} : { domainId: current.domainId }),
+        }
+        return { value: true }
+      }, lockHeld)
+      if (written) clearTransportSessionKeys(id)
+      return written
     }
   }
 
-  private persistDoc(): Promise<void> {
-    const snapshot = this._doc
-    const write = async (): Promise<void> => {
-      if (snapshot !== undefined) await writeJsonAtomic(this.path, snapshot)
-    }
-    this._writeChain = this._writeChain.then(write, write)
-    return this._writeChain
-  }
-
-  /** 按展示顺序返回账号摘要。 */
+  /**
+   * 按展示顺序返回账号摘要：OAuth / 手工账号按存储顺序在前，虚拟 AK/SK 账号在后。
+   *
+   * OAuth 与 AK/SK 是**共存**的多账号，各自按启用开关参与轮转，没有固定优先级。
+   */
   async list(): Promise<CodeArtsAccountSummary[]> {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
-    return doc.order
+    const stored = doc.order
       .filter(id => doc.accounts[id] !== undefined)
-      .map(id => summarizeAccount(id, doc.accounts[id]))
+      .map(id => summarizeAccount(id, doc.accounts[id] as CodeArtsCredential))
+    if (doc.aksk === undefined) return stored
+    return [...stored, summarizeAksk(doc.aksk)]
   }
 
+  /**
+   * 参与调度的账号 id：OAuth 账号在前，虚拟 `aksk` 账号在后。
+   *
+   * 两者共存后，暂停所有 OAuth 账号时账号池会自动落到 AK/SK；没有任何
+   * OAuth / AK/SK 时退回旧的手工 token 降级账号（行为兼容）。
+   */
   async ids(): Promise<string[]> {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
-    return doc.order.filter(id => doc.accounts[id] !== undefined)
+    const stored = doc.order.filter(id => doc.accounts[id] !== undefined)
+    const oauth = stored.filter(id => isOAuthAccount(id, doc.accounts[id] as CodeArtsCredential))
+    const ids = [...oauth]
+    if (doc.aksk !== undefined) ids.push(AKSK_ACCOUNT_ID)
+    if (ids.length > 0) return ids
+    return stored
+  }
+
+  /** 模型快照作用域：手工 token 与 AK/SK 都绑定凭据代际，换账号后不得复用旧目录。 */
+  async modelSnapshotScope(): Promise<string[]> {
+    await this.loaded()
+    const doc = this._doc as CodeArtsAccountDocument
+    const ids = await this.ids()
+    return ids.flatMap(id => {
+      if (id === AKSK_ACCOUNT_ID) {
+        const aksk = doc.aksk
+        if (aksk === undefined) return []
+        return [`${id}:${createHash('sha256').update(aksk.accessKeyId).digest('hex')}`]
+      }
+      const cred = doc.accounts[id]
+      if (cred === undefined) return []
+      if (id !== MANUAL_ACCOUNT_ID) return [id]
+      return [`${id}:${createHash('sha256').update(cred.token).digest('hex')}`]
+    })
   }
 
   async credential(id: string): Promise<CodeArtsCredential | undefined> {
     await this.loaded()
-    return (this._doc as CodeArtsAccountDocument).accounts[id]
+    const doc = this._doc as CodeArtsAccountDocument
+    if (id === AKSK_ACCOUNT_ID) return doc.aksk === undefined ? undefined : akskCredential(doc.aksk)
+    return doc.accounts[id]
   }
 
   /** 首个账号——卡片顶部与 CLI 的「当前」。 */
   async current(): Promise<CodeArtsCredential | undefined> {
     const ids = await this.ids()
-    return ids.length === 0 ? undefined : (this._doc as CodeArtsAccountDocument).accounts[ids[0]]
+    if (ids.length === 0) return undefined
+    const doc = this._doc as CodeArtsAccountDocument
+    if (ids[0] === AKSK_ACCOUNT_ID) return doc.aksk === undefined ? undefined : akskCredential(doc.aksk)
+    return doc.accounts[ids[0] as string]
+  }
+
+  /**
+   * 当前启用的认证来源，完全由账号开关（`paused`）决定：
+   * `mixed` = OAuth 与 AK/SK 同时启用，两者都参与轮转，没有优先级。
+   */
+  async authMode(): Promise<'oauth' | 'aksk' | 'mixed' | 'none'> {
+    await this.loaded()
+    const doc = this._doc as CodeArtsAccountDocument
+    const oauthEnabled = doc.order.some(id => {
+      const cred = doc.accounts[id]
+      return cred !== undefined && isOAuthAccount(id, cred) && cred.paused !== true
+    })
+    const akskEnabled = doc.aksk !== undefined && doc.aksk.paused !== true
+    if (oauthEnabled && akskEnabled) return 'mixed'
+    if (oauthEnabled) return 'oauth'
+    if (akskEnabled) return 'aksk'
+    return 'none'
+  }
+
+  /** 本地保存的 AK/SK（是否存在、掩码 AK；永远不返回 SK）。 */
+  async akskStatus(): Promise<{ configured: boolean; active: boolean; accessKeyIdMasked?: string; label?: string }> {
+    await this.loaded()
+    const doc = this._doc as CodeArtsAccountDocument
+    const aksk = doc.aksk
+    if (aksk === undefined) return { configured: false, active: false }
+    return {
+      configured: true,
+      // active = 参与轮转（未被暂停），与「当前首选模式」无关：OAuth 与 AK/SK 共存。
+      active: aksk.paused !== true,
+      accessKeyIdMasked: maskedAccessKeyId(aksk.accessKeyId),
+      ...(aksk.label === undefined ? {} : { label: aksk.label }),
+    }
+  }
+
+  /** 保存设置界面输入的 AK/SK（0600 落盘到账号文档）。 */
+  async setAksk(
+    accessKeyId: string,
+    secretAccessKey: string,
+    options: { securityToken?: string; label?: string } = {},
+  ): Promise<void> {
+    await this.loaded()
+    const ak = accessKeyId.trim()
+    const sk = secretAccessKey.trim()
+    if (ak === '' || sk === '') throw new Error('accessKeyId and secretAccessKey are required')
+    await this.transact(latest => {
+      latest.aksk = {
+        accessKeyId: ak,
+        secretAccessKey: sk,
+        ...(options.securityToken !== undefined && options.securityToken.trim() !== ''
+          ? { securityToken: options.securityToken.trim() }
+          : {}),
+        ...(options.label !== undefined && options.label.trim() !== ''
+          ? { label: options.label.trim() }
+          : {}),
+        storedAt: Date.now(),
+      }
+      return { value: undefined }
+    })
+    clearTransportSessionKeys(AKSK_ACCOUNT_ID)
+  }
+
+  /** 删除本地保存的 AK/SK（不影响 OAuth 账号）。 */
+  async clearAksk(): Promise<void> {
+    await this.remove(AKSK_ACCOUNT_ID)
   }
 
   async hasCredential(): Promise<boolean> {
@@ -924,12 +1226,12 @@ export class CodeArtsAccountStore {
   /** 新增或更新一个账号，返回它的 id。 */
   async upsert(cred: CodeArtsCredential, id: string = accountIdOf(cred)): Promise<string> {
     await this.loaded()
-    const doc = this._doc as CodeArtsAccountDocument
-    this._slots.get(id)?.invalidate()
-    doc.accounts[id] = cred
-    if (!doc.order.includes(id)) doc.order.push(id)
-    this._slots.set(id, new AccountSlot(cred, this.persisterFor(id), this.log, this.slotLockPath()))
-    await this.persistDoc()
+    await this.transact(latest => {
+      latest.accounts[id] = cred
+      if (!latest.order.includes(id)) latest.order.push(id)
+      return { value: undefined }
+    })
+    clearTransportSessionKeys(id)
     await claimIfPossible(cred)
     return id
   }
@@ -963,41 +1265,36 @@ export class CodeArtsAccountStore {
    */
   async adoptIdentity(id: string, identity: CallerIdentity): Promise<'merged' | 'moved' | 'noop'> {
     await this.loaded()
-    const doc = this._doc as CodeArtsAccountDocument
-    const existing = doc.accounts[id]
-    if (existing === undefined) return 'noop'
-    const targetKey = identity.userId
-    if (targetKey === '' || targetKey === id) {
-      // 键没变，但身份字段值得补上（老条目可能只有 DPoP 键）。
-      doc.accounts[id] = {
-        ...existing,
-        userId: identity.userId === '' ? existing.userId : identity.userId,
+    const outcome = await this.transact(doc => {
+      const existing = doc.accounts[id]
+      if (existing === undefined) return { value: 'noop' as const, write: false }
+      const targetKey = identity.userId
+      if (targetKey === '' || targetKey === id) {
+        doc.accounts[id] = {
+          ...existing,
+          userId: identity.userId === '' ? existing.userId : identity.userId,
+          ...identity.userName === '' ? {} : { userName: identity.userName },
+          ...identity.domainId === '' ? {} : { domainId: identity.domainId },
+        }
+        return { value: 'noop' as const }
+      }
+
+      const target = doc.accounts[targetKey]
+      const keep = target === undefined ? existing : newerCredential(target, existing)
+      doc.accounts[targetKey] = {
+        ...keep,
+        userId: identity.userId,
         ...identity.userName === '' ? {} : { userName: identity.userName },
         ...identity.domainId === '' ? {} : { domainId: identity.domainId },
       }
-      this._slots.get(id)?.invalidate()
-      this._slots.set(id, new AccountSlot(doc.accounts[id], this.persisterFor(id), this.log, this.slotLockPath()))
-      await this.persistDoc()
-      return 'noop'
-    }
-
-    const target = doc.accounts[targetKey]
-    const keep = target === undefined ? existing : newerCredential(target, existing)
-    doc.accounts[targetKey] = {
-      ...keep,
-      userId: identity.userId,
-      ...identity.userName === '' ? {} : { userName: identity.userName },
-      ...identity.domainId === '' ? {} : { domainId: identity.domainId },
-    }
-    delete doc.accounts[id]
-    doc.order = doc.order.filter(existingId => existingId !== id)
-    if (!doc.order.includes(targetKey)) doc.order.push(targetKey)
-    this._slots.get(id)?.invalidate()
-    this._slots.delete(id)
-    this._slots.get(targetKey)?.invalidate()
-    this._slots.set(targetKey, new AccountSlot(doc.accounts[targetKey], this.persisterFor(targetKey), this.log, this.slotLockPath()))
-    await this.persistDoc()
-    return target === undefined ? 'moved' : 'merged'
+      delete doc.accounts[id]
+      doc.order = doc.order.filter(existingId => existingId !== id)
+      if (!doc.order.includes(targetKey)) doc.order.push(targetKey)
+      return { value: target === undefined ? 'moved' as const : 'merged' as const }
+    })
+    clearTransportSessionKeys(id)
+    if (identity.userId !== '') clearTransportSessionKeys(identity.userId)
+    return outcome
   }
 
   /** 手工粘贴 security_token（降级态，无 AK/SK）——固定覆盖同一个「手工」账号。 */
@@ -1007,12 +1304,18 @@ export class CodeArtsAccountStore {
 
   async remove(id: string): Promise<void> {
     await this.loaded()
-    const doc = this._doc as CodeArtsAccountDocument
-    this._slots.get(id)?.invalidate()
-    this._slots.delete(id)
-    delete doc.accounts[id]
-    doc.order = doc.order.filter(existing => existing !== id)
-    await this.persistDoc()
+    await this.transact(doc => {
+      if (id === AKSK_ACCOUNT_ID) {
+        if (doc.aksk === undefined) return { value: undefined, write: false }
+        delete doc.aksk
+        return { value: undefined }
+      }
+      if (doc.accounts[id] === undefined) return { value: undefined, write: false }
+      delete doc.accounts[id]
+      doc.order = doc.order.filter(existing => existing !== id)
+      return { value: undefined }
+    })
+    clearTransportSessionKeys(id)
   }
 
   /**
@@ -1023,29 +1326,33 @@ export class CodeArtsAccountStore {
    */
   async setPaused(id: string, paused: boolean): Promise<boolean> {
     await this.loaded()
-    const doc = this._doc as CodeArtsAccountDocument
-    const cred = doc.accounts[id]
-    if (cred === undefined) return false
-    doc.accounts[id] = { ...cred, paused }
-    const slot = this._slots.get(id)
-    slot?.invalidate()
-    this._slots.set(id, new AccountSlot(doc.accounts[id], this.persisterFor(id), this.log, this.slotLockPath()))
-    await this.persistDoc()
-    return true
+    return this.transact(doc => {
+      if (id === AKSK_ACCOUNT_ID) {
+        if (doc.aksk === undefined) return { value: false, write: false }
+        doc.aksk = { ...doc.aksk, paused }
+        return { value: true }
+      }
+      const cred = doc.accounts[id]
+      if (cred === undefined) return { value: false, write: false }
+      doc.accounts[id] = { ...cred, paused }
+      return { value: true }
+    })
   }
 
   /** 置顶 / 取消置顶：只改变轮转先后，不绕过冷却与并发上限。 */
   async setPinned(id: string, pinned: boolean): Promise<boolean> {
     await this.loaded()
-    const doc = this._doc as CodeArtsAccountDocument
-    const cred = doc.accounts[id]
-    if (cred === undefined) return false
-    doc.accounts[id] = { ...cred, pinned }
-    const slot = this._slots.get(id)
-    slot?.invalidate()
-    this._slots.set(id, new AccountSlot(doc.accounts[id], this.persisterFor(id), this.log, this.slotLockPath()))
-    await this.persistDoc()
-    return true
+    return this.transact(doc => {
+      if (id === AKSK_ACCOUNT_ID) {
+        if (doc.aksk === undefined) return { value: false, write: false }
+        doc.aksk = { ...doc.aksk, pinned }
+        return { value: true }
+      }
+      const cred = doc.accounts[id]
+      if (cred === undefined) return { value: false, write: false }
+      doc.accounts[id] = { ...cred, pinned }
+      return { value: true }
+    })
   }
 
   /** shim 用：参与轮转的账号 id（排除用户暂停的）。 */
@@ -1059,7 +1366,9 @@ export class CodeArtsAccountStore {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
     const ids = await this.ids()
-    return ids.filter(id => doc.accounts[id]?.paused === true)
+    return ids.filter(id => id === AKSK_ACCOUNT_ID
+      ? doc.aksk?.paused === true
+      : doc.accounts[id]?.paused === true)
   }
 
   /** 置顶账号的 id 列表（给账号池排序用）。 */
@@ -1067,16 +1376,21 @@ export class CodeArtsAccountStore {
     await this.loaded()
     const doc = this._doc as CodeArtsAccountDocument
     const ids = await this.ids()
-    return ids.filter(id => doc.accounts[id]?.pinned === true)
+    return ids.filter(id => id === AKSK_ACCOUNT_ID
+      ? doc.aksk?.pinned === true
+      : doc.accounts[id]?.pinned === true)
   }
 
   /** 清空全部账号（整体登出）。 */
   async clear(): Promise<void> {
     await this.loaded()
-    for (const slot of this._slots.values()) slot.invalidate()
-    this._slots.clear()
-    this._doc = { version: 1, order: [], accounts: {} }
-    await this.persistDoc()
+    await this.transact(latest => {
+      latest.accounts = {}
+      latest.order = []
+      delete latest.aksk
+      return { value: undefined }
+    })
+    clearTransportSessionKeys()
     // 旧的单凭证文件也要删：留着它，一旦账号文档被删掉就会「复活」出一个
     // 早已登出的凭证。
     await clearCredential(this.legacyPath)
@@ -1085,9 +1399,22 @@ export class CodeArtsAccountStore {
   /** 给 shim 用：解析某账号的签名材料（内部含续期）。 */
   async resolve(id: string): Promise<ResolvedCredential | undefined> {
     await this.loaded()
+    const doc = this._doc as CodeArtsAccountDocument
+    if (id === AKSK_ACCOUNT_ID) {
+      const aksk = doc.aksk
+      if (aksk === undefined) return undefined
+      return {
+        accountId: AKSK_ACCOUNT_ID,
+        token: aksk.securityToken ?? '',
+        accessKeyId: aksk.accessKeyId,
+        secretAccessKey: aksk.secretAccessKey,
+        securityToken: aksk.securityToken ?? '',
+      }
+    }
     const first = this._slots.get(id)
     if (first === undefined) return undefined
     let cred = await first.ensureFresh()
+    cred = this._slots.get(id)?.credential ?? cred
     // refresh_token 被守护进程先一步用掉：重读磁盘拿它刚写回的新令牌再试一次。
     // 这一步同时修掉了「后刷的一方把对方的新令牌覆盖成旧的」。
     if (first.lastFailure === 'used') {
@@ -1105,6 +1432,7 @@ export class CodeArtsAccountStore {
       }
     }
     return {
+      accountId: id,
       token: cred.token,
       accessKeyId: cred.accessKeyId,
       secretAccessKey: cred.secretAccessKey,
@@ -1120,6 +1448,7 @@ export class CodeArtsAccountStore {
    */
   async forceRefresh(id: string, seenToken?: string): Promise<CodeArtsCredential | undefined> {
     await this.loaded()
+    if (id === AKSK_ACCOUNT_ID) return undefined
     let slot = this._slots.get(id)
     if (slot === undefined) return undefined
     // 别的请求已经换过凭证：拿新的去重试；但新凭证自己也是 stale 的话就别再试了。
@@ -1145,35 +1474,19 @@ export class CodeArtsAccountStore {
    * 只在续期失败后调用，重建会让在飞的刷新结果作废（代际号），这正是我们要的。
    */
   private async reloadIfPeerAdvanced(id: string): Promise<boolean> {
-    const doc = await readAccountDocument(this.path)
-    const next = doc?.accounts[id]?.refreshToken
-    if (doc === undefined || next === undefined) return false
-    if (next === this._slots.get(id)?.credential.refreshToken) return false
-    for (const slot of this._slots.values()) slot.invalidate()
-    this.adopt(doc)
-    return true
+    const result = await withRefreshLock(this.slotLockPath(), async () => {
+      const doc = await readAccountDocument(this.path)
+      const next = doc?.accounts[id]?.refreshToken
+      if (doc === undefined || next === undefined) return { advanced: false }
+      if (next === this._slots.get(id)?.credential.refreshToken) return { advanced: false }
+      this.adopt(doc)
+      return { advanced: true }
+    })
+    return result?.advanced === true
   }
 
-  /**
-   * 把账号标成 stale。
-   *
-   * 必须先重读磁盘再写：内存里的 `_doc` 可能是几小时前的快照，直接落库会把另一个
-   * 账号（或本账号）刚被守护进程轮换出来的 refresh_token 覆盖回旧的 —— 2026-11-13
-   * 真踩过，代价是必须重新登录。
-   */
+  /** 标 stale 也经过代际校验；若 keeper 已轮换，不得把新凭证判死。 */
   private async markStale(id: string): Promise<void> {
-    const doc = await readAccountDocument(this.path)
-    if (doc !== undefined && doc.accounts[id] !== undefined) {
-      if (doc.accounts[id].stale === true) return
-      doc.accounts[id] = { ...doc.accounts[id], stale: true }
-      this.adopt(doc)
-      try {
-        await this.persistDoc()
-      } catch {
-        // 落库失败不阻断：内存里已经是 stale。
-      }
-      return
-    }
     await this._slots.get(id)?.markStale().catch(() => {})
   }
 
@@ -1189,11 +1502,13 @@ export class CodeArtsAccountStore {
    * 重读会把所有槽位重建，正在跑的刷新结果会被代际号拦下，不会写回。
    */
   async reloadFromDisk(): Promise<boolean> {
-    const doc = await readAccountDocument(this.path)
-    if (doc === undefined) return false
-    for (const slot of this._slots.values()) slot.invalidate()
-    this.adopt(doc)
-    return true
+    const result = await withRefreshLock(this.slotLockPath(), async () => {
+      const doc = await readAccountDocument(this.path)
+      if (doc === undefined) return false
+      this.adopt(doc)
+      return true
+    })
+    return result === true
   }
 
   /**

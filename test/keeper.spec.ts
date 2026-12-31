@@ -2,7 +2,11 @@ import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { CodeArtsAccountStore, credentialFromOAuth, readAccountDocument } from '../src/auth.ts'
+import { refreshKeeperAccount } from '../src/keeper-refresh.ts'
+import { OAuthTokenError } from '../src/oauth.ts'
+import { acquireRefreshLock, refreshLockPath } from '../src/refresh-lock.ts'
 import {
   KEEPER_STALE_MS,
   KEEPER_TICK_MS,
@@ -222,5 +226,97 @@ describe('update installer handoff', () => {
     expect(launcher.command.length).toBeGreaterThan(0)
     const bundled = bundledNodeExecutable()
     if (bundled !== undefined) expect(launcher.command).toBe(bundled)
+  })
+})
+
+describe('keeper per-account refresh lock', () => {
+  function oauthToken(overrides: Record<string, unknown> = {}): never {
+    return {
+      securityToken: 'keeper-sts-old',
+      accessKeyId: '',
+      secretAccessKey: '',
+      refreshToken: 'keeper-refresh-old',
+      clientId: 'client-1',
+      dpopPrivateKey: { kty: 'EC', crv: 'P-256', x: 'fixture-x', y: 'fixture-y', d: 'fixture-d' },
+      expiration: new Date(Date.now() + 60_000).toISOString(),
+      userId: 'uid-a',
+      userName: 'alice',
+      domainId: 'domain-a',
+      ...overrides,
+    } as never
+  }
+
+  async function seed() {
+    const accountsPath = join(home, '.codearts-accounts.json')
+    const expected = credentialFromOAuth(oauthToken())
+    await new CodeArtsAccountStore(accountsPath).upsert(expected)
+    return {
+      accountsPath,
+      expected,
+      options: {
+        accountsPath,
+        lockPath: refreshLockPath(home),
+        id: 'uid-a',
+        expected,
+        usedStreak: new Map<string, number>(),
+      },
+    }
+  }
+
+  it('serializes concurrent network refreshes and preserves the successful rotated token', async () => {
+    const { options } = await seed()
+    let release: (value: unknown) => void = () => {}
+    const refresh = vi.fn(() => new Promise(resolve => { release = resolve }))
+    const first = refreshKeeperAccount({ ...options, refresh: refresh as never })
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1))
+    const second = refreshKeeperAccount({ ...options, refresh: refresh as never })
+    release(oauthToken({ securityToken: 'keeper-sts-new', refreshToken: 'keeper-refresh-new' }))
+    const [a, b] = await Promise.all([first, second])
+
+    expect(a.status).toBe('refreshed')
+    expect(b.status).toBe('superseded')
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(options.usedStreak.size).toBe(0)
+    expect((await readAccountDocument(options.accountsPath))?.accounts['uid-a']).toMatchObject({
+      token: 'keeper-sts-new',
+      refreshToken: 'keeper-refresh-new',
+      userId: 'uid-a',
+      userName: 'alice',
+      domainId: 'domain-a',
+      stale: false,
+    })
+  })
+
+  it('does not count lock-busy as a used-token failure or mark stale', async () => {
+    const { options } = await seed()
+    const release = await acquireRefreshLock(options.lockPath)
+    const refresh = vi.fn()
+    try {
+      const outcome = await refreshKeeperAccount({ ...options, refresh, lockWaitMs: 100 })
+      expect(outcome.status).toBe('busy')
+      expect(refresh).not.toHaveBeenCalled()
+      expect(options.usedStreak.size).toBe(0)
+      expect((await readAccountDocument(options.accountsPath))?.accounts['uid-a']?.stale).toBeUndefined()
+    } finally {
+      await release?.()
+    }
+  })
+
+  it('does not count a superseded commit as a used-token failure or mark stale', async () => {
+    const { options } = await seed()
+    options.usedStreak.set('uid-a', 2) // 上一代已有两次失败，换代后不能第三次误标 stale。
+    const replacement = { ...options.expected, token: 'replacement-from-relogin', storedAt: Date.now() + 1 }
+    await new CodeArtsAccountStore(options.accountsPath).upsert(replacement)
+    const refresh = vi.fn(async () => {
+      throw new OAuthTokenError('refresh', 400, 'STS5.1806 the refresh token has been used')
+    })
+    const outcome = await refreshKeeperAccount({ ...options, refresh })
+
+    expect(outcome.status).toBe('superseded')
+    expect(refresh).not.toHaveBeenCalled()
+    expect(options.usedStreak.size).toBe(0)
+    const stored = (await readAccountDocument(options.accountsPath))?.accounts['uid-a']
+    expect(stored?.token).toBe('replacement-from-relogin')
+    expect(stored?.stale).toBeUndefined()
   })
 })

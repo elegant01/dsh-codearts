@@ -58,6 +58,7 @@ export interface CodeArtsSettingsKey {
   benefitBlockedHint: string
   modelImages: string
   modelInvoked: string
+  modelOffPeakDiscount: string
   modelBusyNow: string
   modelError: string
   testModel: string
@@ -76,6 +77,21 @@ export interface CodeArtsSettingsKey {
   signingIn: string
   openManually: string
   manualToken: string
+  /** AK/SK 登录（本地保存，与 OAuth 账号共存）。 */
+  akskLogin: string
+  akskToolbarAdd: string
+  akskAccessKeyLabel: string
+  akskAccessKeyPlaceholder: string
+  akskSecretKeyLabel: string
+  akskSecretKeyPlaceholder: string
+  akskSecurityTokenLabel: string
+  akskSecurityTokenPlaceholder: string
+  akskSave: string
+  akskClear: string
+  akskActiveHint: string
+  akskInactiveHint: string
+  akskTag: string
+  akskClaimHint: string
   loginFailed: string
   /** 远程部署：浏览器回调打不到服务器时，粘贴地址栏里的回调地址（issue #26）。 */
   remoteCallbackHint: string
@@ -231,6 +247,8 @@ export interface CodeArtsSettingsKey {
   placeholderExpired: string
   /** {position} 排队位次。 */
   placeholderQueued: string
+  /** {seconds} 全账号上游冷却的剩余秒数。 */
+  placeholderCooling: string
   /** 用户消息操作行里的排队标识与悬浮说明。 */
   userActionQueue: string
   userActionQueueTitle: string
@@ -249,6 +267,9 @@ export interface CodeArtsSettingsKey {
   displayQueueWaitTitle: string
   displayQueueWaitHint: string
   displayQueueWaitToggle: string
+  displayTransportEncryptTitle: string
+  displayTransportEncryptHint: string
+  displayTransportEncryptToggle: string
   displayKeeperTitle: string
   displayKeeperHint: string
   displayKeeperToggle: string
@@ -300,7 +321,7 @@ export const zh: CodeArtsSettingsKey = {
   statusSignedOut: '未登录',
   statusExpired: '凭证已过期',
   descSignedIn: '凭证已就绪，勾选的模型会出现在模型选择器里。',
-  descSignedOut: '用华为云账号登录，或手动粘贴一个 CodeArts cloud_dragon_token。',
+  descSignedOut: '用华为云账号登录，或在下方填写 AK/SK（本地保存）；两者可同时启用。',
   statusLoading: '加载中…',
   statusUnavailable: '状态读取失败',
   descLoading: '正在读取账号、模型与用量…',
@@ -341,6 +362,7 @@ export const zh: CodeArtsSettingsKey = {
   benefitBlockedHint: '{n} 个福利模型今天被上游判定没有权益（活动领完或渠道未开），发出去会直接报 benefit not found。',
   modelImages: '识图',
   modelInvoked: '已用 {n} 次',
+  modelOffPeakDiscount: '存在分时段优惠（不代表当前生效）',
   modelBusyNow: '排队中',
   modelError: '异常',
   testModel: '测试',
@@ -359,6 +381,20 @@ export const zh: CodeArtsSettingsKey = {
   signingIn: '登录中…（请在浏览器完成授权）',
   openManually: '若未自动打开，请手动访问：',
   manualToken: '手动粘贴 token（降级）',
+  akskLogin: '使用 AK/SK 登录（本地保存）',
+  akskToolbarAdd: '填写 AK/SK',
+  akskAccessKeyLabel: 'Access Key (AK)',
+  akskAccessKeyPlaceholder: '华为云 Access Key Id',
+  akskSecretKeyLabel: 'Secret Key (SK)',
+  akskSecretKeyPlaceholder: '华为云 Secret Access Key',
+  akskSecurityTokenLabel: 'Security Token（可选）',
+  akskSecurityTokenPlaceholder: '临时 AK/SK 才需要填写',
+  akskSave: '保存 AK/SK',
+  akskClear: '清除 AK/SK',
+  akskActiveHint: '当前使用本地保存的 AK/SK（OAuth 账号已暂停或未启用）。',
+  akskInactiveHint: '本地已保存 AK/SK（{ak}），已作为独立账号参与轮转；OAuth 与它可同时启用。',
+  akskTag: 'AK/SK',
+  akskClaimHint: 'AK/SK 模式下暂不支持每日签到领取（需要 OAuth 登录态）。',
   loginFailed: '登录失败，请重试',
   remoteCallbackHint: '远程部署？浏览器打不开服务器上的回调地址时，把地址栏里的完整回调地址粘贴到这里。',
   remoteCallbackLabel: '回调地址',
@@ -490,6 +526,7 @@ export const zh: CodeArtsSettingsKey = {
   placeholderSignedOut: '输入消息（CodeArts 尚未登录）',
   placeholderExpired: '输入消息（CodeArts 登录已过期）',
   placeholderQueued: '输入消息（CodeArts 排队第 {position} 位）',
+  placeholderCooling: '输入消息（上游限流，约 {seconds} 秒后重试）',
   userActionQueue: 'CodeArts 排队第 {position} 位',
   userActionQueueTitle: '点击查看 CodeArts 各账号剩余积分',
   tabDisplay: '显示',
@@ -507,6 +544,9 @@ export const zh: CodeArtsSettingsKey = {
   displayQueueWaitTitle: '排队等待',
   displayQueueWaitHint: '上游在高峰期会回「当前请求量较大，您排在第 N 位」。打开这一项后，插件不再直接报错，而是提前打开回复流、每 20 秒发一个空帧保住连接，一直轮询到轮到再继续（最长 15 分钟）。代价：等待期间界面上已经开始「回复」，而且这一条请求会一直占着；想立刻做别的事可以点「停止生成」。默认关闭，因为这是让你自己决定要不要等。',
   displayQueueWaitToggle: '排队时一直等到轮到（最长 15 分钟，默认关闭）',
+  displayTransportEncryptTitle: '传输加密（SM4-GCM）',
+  displayTransportEncryptHint: '按 CodeArts CLI 26.12.8.5 的协议协商 P-256 会话密钥，使用 SM4-GCM 加密聊天请求体并解密响应流；OpenAI 与 Anthropic 两条协议共用这一开关。默认关闭。开启后采用 fail-closed：协商、加密或解密失败会直接报错，不会把聊天内容改发明文；普通网络错误也不会自动重放请求。',
+  displayTransportEncryptToggle: '开启 SM4-GCM 传输加密（默认关闭）',
   displayKeeperTitle: '常驻保活（DSH 关掉后仍续登录）',
   displayKeeperHint: '上游给的登录凭证只活 2 小时，但要靠它换新的登录凭证（refresh token），那个能活 30 天。打开这一项后，DSH 会在系统里另起一个独立的后台进程，每 20 分钟替你续一次——所以哪怕 DSH 关着、好几天不开，回来也不用重新登录。这个进程不随 DSH 退出，要用下面的「结束」按钮手动停。默认关闭：不经你同意就在系统里留一个常驻进程不合适。',
   displayKeeperToggle: '开启常驻保活进程（默认关闭）',
@@ -554,7 +594,7 @@ export const en: CodeArtsSettingsKey = {
   statusSignedOut: 'Not signed in',
   statusExpired: 'Credential expired',
   descSignedIn: 'Credential is ready. Checked models show up in the model picker.',
-  descSignedOut: 'Sign in with your Huawei Cloud account, or paste a CodeArts cloud_dragon_token.',
+  descSignedOut: 'Sign in with your Huawei Cloud account, or enter an AK/SK below (saved locally); both can be enabled together.',
   statusLoading: 'Loading…',
   statusUnavailable: 'Status unavailable',
   descLoading: 'Reading accounts, models and usage…',
@@ -595,6 +635,7 @@ export const en: CodeArtsSettingsKey = {
   benefitBlockedHint: '{n} benefit model(s) were told they have no entitlement today (campaign exhausted or channel not opened); sending to them fails with benefit not found.',
   modelImages: 'Images',
   modelInvoked: '{n} used',
+  modelOffPeakDiscount: 'Off-peak discount available (not necessarily active now)',
   modelBusyNow: 'Queued',
   modelError: 'Unavailable',
   testModel: 'Test',
@@ -613,6 +654,20 @@ export const en: CodeArtsSettingsKey = {
   signingIn: 'Signing in… (finish authorization in your browser)',
   openManually: 'If it did not open automatically, visit:',
   manualToken: 'Paste token manually (fallback)',
+  akskLogin: 'Use AK/SK sign-in (saved locally)',
+  akskToolbarAdd: 'Enter AK/SK',
+  akskAccessKeyLabel: 'Access Key (AK)',
+  akskAccessKeyPlaceholder: 'Huawei Cloud Access Key Id',
+  akskSecretKeyLabel: 'Secret Key (SK)',
+  akskSecretKeyPlaceholder: 'Huawei Cloud Secret Access Key',
+  akskSecurityTokenLabel: 'Security Token (optional)',
+  akskSecurityTokenPlaceholder: 'Only needed for temporary AK/SK',
+  akskSave: 'Save AK/SK',
+  akskClear: 'Clear AK/SK',
+  akskActiveHint: 'Using the locally saved AK/SK (the OAuth account is paused or not enabled).',
+  akskInactiveHint: 'Local AK/SK ({ak}) is saved and participates in rotation as its own account; OAuth and AK/SK can be enabled together.',
+  akskTag: 'AK/SK',
+  akskClaimHint: 'Daily check-in claims are unavailable in AK/SK mode (an OAuth session is required).',
   loginFailed: 'Sign-in failed, please retry',
   remoteCallbackHint: 'Remote deployment? If the browser cannot reach the callback on the server, paste the full callback URL from its address bar here.',
   remoteCallbackLabel: 'Callback URL',
@@ -744,6 +799,7 @@ export const en: CodeArtsSettingsKey = {
   placeholderSignedOut: 'Message (CodeArts is not signed in)',
   placeholderExpired: 'Message (CodeArts sign-in expired)',
   placeholderQueued: 'Message (CodeArts queued at position {position})',
+  placeholderCooling: 'Message (upstream rate limited — retry in ~{seconds}s)',
   userActionQueue: 'CodeArts queued at {position}',
   userActionQueueTitle: 'View remaining credits for each CodeArts account',
   tabDisplay: 'Display',
@@ -761,6 +817,9 @@ export const en: CodeArtsSettingsKey = {
   displayQueueWaitTitle: 'Queue waiting',
   displayQueueWaitHint: 'At peak times upstream answers "the request volume is high, you are #N in the queue". With this on, the plugin stops failing immediately: it opens the reply stream early and sends an empty frame every 20 seconds to keep the connection alive, polling until your turn (up to 15 minutes). The trade-off: the UI already looks like an answer in progress, and the request stays occupied — press "Stop generating" if you need to do something else. Off by default, because whether to wait is your call.',
   displayQueueWaitToggle: 'Wait for your turn when queued (up to 15 minutes, off by default)',
+  displayTransportEncryptTitle: 'Transport encryption (SM4-GCM)',
+  displayTransportEncryptHint: 'Negotiates a P-256 session key with the CodeArts CLI 26.12.8.5 protocol, encrypts chat request bodies with SM4-GCM and decrypts the response stream; the same switch applies to both OpenAI and Anthropic paths. Off by default. When enabled this is fail-closed: negotiation, encryption or decryption failures return an error instead of sending chat content as plaintext, and ordinary network failures do not automatically replay the request.',
+  displayTransportEncryptToggle: 'Enable SM4-GCM transport encryption (off by default)',
   displayKeeperTitle: 'Keep-alive process (stays signed in while DSH is closed)',
   displayKeeperHint: 'The login token upstream hands out only lives 2 hours, but the refresh token behind it lives 30 days. With this on, DSH starts a separate background process that refreshes the credential every 20 minutes — so even after DSH has been closed for days, you come back without signing in again. That process outlives DSH; stop it with the button below. Off by default: leaving a resident process on your machine without asking is not something a plugin should do.',
   displayKeeperToggle: 'Run the keep-alive background process (off by default)',

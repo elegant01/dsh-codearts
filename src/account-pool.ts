@@ -52,6 +52,8 @@ export interface AccountRuntime {
   maxConcurrent: number
   /** 冷却截止时间（epoch ms）；0 表示没在冷却。 */
   coolUntil: number
+  /** 与 coolUntil 相同且仅来自网关/软限流时存在；其他冷却不显示限流提示。 */
+  rateLimitUntil?: number
   /** 撞上游并发上限后的「优先避开」截止时间。 */
   cappedUntil: number
   /** 最近一次撞上限的时刻（0 = 没有待量的样本），用来在排队成功后量出释放时长。 */
@@ -349,6 +351,24 @@ export class CodeArtsAccountPool {
   }
 
   /**
+   * 所有可参与轮转的账号都在冷却时，返回最近一个账号的绝对解冻时刻。
+   *
+   * capped 只是选号偏好，`pick()` 在没有更优候选时仍会选中它；健康但本地槽位
+   * 占满的账号也不是上游冷却。这两种情况都不能冒充「全账号限流」。禁用和暂停
+   * 的账号不会自行恢复，直接排除；排除后没有候选时同样返回 undefined。
+   */
+  upstreamRateLimitRetryAt(): number | undefined {
+    const now = this.now()
+    let soonest: number | undefined
+    for (const account of this.accounts.values()) {
+      if (account.disabled || this.paused.has(account.id)) continue
+      if (account.coolUntil <= now || account.rateLimitUntil !== account.coolUntil) return undefined
+      if (soonest === undefined || account.coolUntil < soonest) soonest = account.coolUntil
+    }
+    return soonest
+  }
+
+  /**
    * 睡到最近一个冷却账号解冻，最多 `maxWaitMs`。
    *
    * 返回 true = 已经醒了（可能刚好到解冻时刻）；false = 没有冷却中的号、预算不够
@@ -427,6 +447,7 @@ export class CodeArtsAccountPool {
     if (account === undefined) return
     account.disabled = false
     account.coolUntil = 0
+    delete account.rateLimitUntil
     account.cappedUntil = 0
     account.lastCapAt = 0
     account.errorCount = 0
@@ -434,11 +455,13 @@ export class CodeArtsAccountPool {
     this.notifyWaiters()
   }
 
-  /** 上游 5xx / 软限流：短时冷却。 */
-  cooldown(id: string, ms: number, reason: string): void {
+  /** 上游错误冷却；只有明确的网关/软限流才给输入框显示限流倒计时。 */
+  cooldown(id: string, ms: number, reason: string, kind: 'rate' | 'other' = 'other'): void {
     const account = this.accounts.get(id)
     if (account === undefined) return
     account.coolUntil = this.now() + ms
+    if (kind === 'rate') account.rateLimitUntil = account.coolUntil
+    else delete account.rateLimitUntil
     account.lastError = reason
   }
 
@@ -450,6 +473,7 @@ export class CodeArtsAccountPool {
     account.lastError = reason
     if (threshold > 0 && account.errorCount >= threshold) {
       account.coolUntil = this.now() + cooldownMs
+      delete account.rateLimitUntil
     }
   }
 
@@ -459,6 +483,7 @@ export class CodeArtsAccountPool {
     if (account === undefined) return
     account.errorCount = 0
     account.coolUntil = 0
+    delete account.rateLimitUntil
     account.lastError = undefined
     // 成功本身就是「这个号的槽位空了」的铁证：避让提示继续留着，卡片会把这个刚跑通的号
     // 显示成「避让中」（web-status 那句 avoiding it for ~Ns），纯属假状态。

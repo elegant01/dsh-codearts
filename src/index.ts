@@ -29,7 +29,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-authorization'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type { CredentialKey } from '@deepseek-ai/dsh-credentials/types'
-import { CodeArtsAccountStore, codeartsAccountsPath, codeartsDebugLogPath, codeartsRefreshLogPath } from './auth.ts'
+import { AKSK_ACCOUNT_ID, CodeArtsAccountStore, codeartsAccountsPath, codeartsDebugLogPath, codeartsRefreshLogPath } from './auth.ts'
 import { CodeArtsAccountPool, DEFAULT_MAX_CONCURRENT } from './account-pool.ts'
 import {
   catalogSignature,
@@ -40,7 +40,8 @@ import {
   withMaxTokensOverride,
   type CodeArtsModelInfo,
 } from './catalog.ts'
-import { refreshCatalog } from './discovery.ts'
+import { refreshCatalog, restoreCatalogSnapshot } from './discovery.ts'
+import { persistModelsSnapshot } from './model-snapshot.ts'
 import { CodeArtsUsageTracker, codeartsUsagePath } from './usage.ts'
 import {
   codeartsAutoClaimPath,
@@ -53,9 +54,10 @@ import {
 } from './autoclaim.ts'
 import { CodeArtsQueueGate } from './queue.ts'
 import { CodeArtsCreditCache } from './credits.ts'
-import { createCodeArtsAdapter, CODEARTS_PROVIDER } from './adapter.ts'
+import { createCodeArtsAdapter, CODEARTS_PROVIDER, type CodeArtsApiProtocol } from './adapter.ts'
 import { probePiAiCompat } from './pi-ai-compat.ts'
-import { createCodeArtsShim, recentRequestShapes, recentUsageShapes } from './shim.ts'
+import { createCodeArtsShim, DEFAULT_ANTHROPIC_MODEL, recentRequestShapes, recentUsageShapes } from './shim.ts'
+import { DEFAULT_VISION_MODEL } from './vision-routing.ts'
 import { registerCodeArtsStatusRoute, runInteractiveLogin, summarizeClaims } from './web-status.ts'
 import type {
   CodeArtsAccountCredits,
@@ -180,6 +182,17 @@ export interface Config {
    * 宿主快照，改了要重载插件才生效。
    */
   retryPolicy?: { maxRetries?: number; initialDelayMs?: number; maxDelayMs?: number }
+  /**
+   * Wire protocol between DSH's pi-ai adapter and the internal loopback shim.
+   * Defaults to `anthropic-messages` (DSH's preferred protocol); set to
+   * `openai-completions` to fall back. Snapshot at provider registration, so a
+   * change requires reloading the plugin.
+   */
+  apiProtocol?: CodeArtsApiProtocol
+  /** Fallback CodeArts model for Anthropic requests whose model name is unknown (default glm-5.3-flash). */
+  anthropicModel?: string
+  /** Vision model used when a text-only model receives a new image (default glm-5.3-flash). */
+  visionModel?: string
   /** 对话输入框下方那行「积分 N」是否显示。缺省 = 显示（老配置不改行为）。 */
   showCreditDock?: boolean
   /** 等上游开流时那行「排队第 N 位」是否显示。缺省 = 显示。 */
@@ -231,6 +244,8 @@ export interface Config {
    * 主动选择的行为，所以不默认开。
    */
   queueWaitUntilReady?: boolean
+  /** SM4-GCM 传输加密，缺省关闭；开启后协商或加密失败不会回退明文。 */
+  transportEncrypt?: boolean
 }
 
 interface VolatileValue<T> {
@@ -262,6 +277,9 @@ export const Config: z<Config> = z.object({
     initialDelayMs: z.natural(),
     maxDelayMs: z.natural(),
   }).description('Host retry budget for this provider (issue #14). Defaults to 8 retries (≈45.5s of backoff) so it outlasts the 30s account cooldown; changes apply after the plugin reloads.').volatile(),
+  apiProtocol: z.union(['openai-completions', 'anthropic-messages']).default('anthropic-messages').description('Wire protocol between the DSH pi-ai adapter and the internal loopback shim. Defaults to anthropic-messages; changes apply after the plugin reloads.').volatile(),
+  anthropicModel: z.string().default(DEFAULT_ANTHROPIC_MODEL).description('Fallback CodeArts model for Anthropic requests whose model name is unknown (default glm-5.3-flash). Applies immediately.').volatile(),
+  visionModel: z.string().default(DEFAULT_VISION_MODEL).description('Vision model used when a text-only CodeArts model receives a new image (default glm-5.3-flash). Applies immediately.').volatile(),
   showCreditDock: z.boolean().default(true).description('Show the remaining-credits line under the chat input box').volatile(),
   showQueueDock: z.boolean().default(true).description('Show the upstream queue position under the chat input box').volatile(),
   showSidebarPanel: z.boolean().default(false).description('Show a CodeArts icon in the DSH sidebar icon column, opening this page in the middle column').volatile(),
@@ -270,6 +288,7 @@ export const Config: z<Config> = z.object({
   autoClaim: z.boolean().default(false).description('Automatically claim the daily sign-in credits for every signed-in account').volatile(),
   keepAliveDaemon: z.boolean().default(false).description('Keep a detached background process that refreshes the OAuth credential while DSH is closed').volatile(),
   queueWaitUntilReady: z.boolean().default(false).description('When upstream rejects with "queued", keep the stream alive and wait up to 15 minutes for a turn instead of failing (issue #10)').volatile(),
+  transportEncrypt: z.boolean().default(false).description('Encrypt CodeArts chat requests with SM4-GCM. Off by default; when enabled, negotiation or encryption failures are returned without plaintext fallback.').volatile(),
 }) as unknown as z<Config>
 
 function settingsCompatNamespace(ctx: Context): SettingsNamespace {
@@ -348,6 +367,15 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     if (signature === announcedCatalog) return
     announcedCatalog = signature
     ctx.emit('llm/models-updated', CODEARTS_PROVIDER)
+  }
+  // 先恢复同账号集合的近期目录，首轮发现无论失败还是尚未完成都不会只剩空选择器。
+  // 首轮成功后 refreshCatalog 会同步替换内存目录，下面再保存新的快照。
+  try {
+    if (await restoreCatalogSnapshot(store, catalog)) {
+      ctx.logger.debug(`dsh-codearts: loaded ${catalog.current().length} models from the last snapshot`)
+    }
+  } catch {
+    // 快照或账号库读取失败不能阻断启动；本轮动态发现仍会照常执行。
   }
   // 用量账本：记本机经插件发出的请求（账号总额度见 credits.ts，这里只记本机）。
   const usage = new CodeArtsUsageTracker({ path: codeartsUsagePath() })
@@ -538,6 +566,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     autoClaim: current().autoClaim === true,
     keepAliveDaemon: current().keepAliveDaemon === true,
     queueWait: current().queueWaitUntilReady === true,
+    transportEncrypt: current().transportEncrypt === true,
   })
 
   const setDock = async (patch: Partial<CodeArtsDockFlags>): Promise<boolean> => {
@@ -552,6 +581,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       ...patch.autoClaim === undefined ? {} : { autoClaim: patch.autoClaim },
       ...patch.keepAliveDaemon === undefined ? {} : { keepAliveDaemon: patch.keepAliveDaemon },
       ...patch.queueWait === undefined ? {} : { queueWaitUntilReady: patch.queueWait },
+      ...patch.transportEncrypt === undefined ? {} : { transportEncrypt: patch.transportEncrypt },
     })
     return true
   }
@@ -739,9 +769,17 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
    * 这种差异排查起来极其费劲。
    */
   const claimAll = async (accountId?: string): Promise<CodeArtsClaimResult> => {
-    const ids = accountId === undefined ? await store.ids() : [accountId]
+    const ids = accountId === undefined
+      ? (await store.dispatchIds()).filter(id => id !== AKSK_ACCOUNT_ID)
+      : accountId === AKSK_ACCOUNT_ID ? [] : [accountId]
     if (ids.length === 0) {
-      return { ok: false, claimed: false, state: 'failed', amount: 0, message: 'no usable credential' }
+      return {
+        ok: false,
+        claimed: false,
+        state: 'failed',
+        amount: 0,
+        message: '没有启用中的 OAuth 账号可领取签到（AK/SK 不参与该流程）',
+      }
     }
     // 逐号串行领：签到是轻量操作，串行能避免同一时刻对福利中心打一串并发。
     const results: CodeArtsClaimAccountResult[] = []
@@ -824,6 +862,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     concurrency: () => ({ default: concurrencyNow, caps: { ...concurrencyCapsNow } }),
     setAccountConcurrency,
     pool: () => pool.list(),
+    rateLimitRetryAt: () => pool.upstreamRateLimitRetryAt(),
     // 重新登录/贴新 token 成功后，把这个号从禁用里捞出来（disabled 不清的话登录也救不回来）。
     reviveAccount: id => pool.revive(id),
     usage: () => usage.snapshot(),
@@ -849,6 +888,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     },
     dock,
     setDock,
+    transportEncrypt: () => current().transportEncrypt === true,
     keeper: keeperView,
     stopKeeper: async () => {
       const outcome = await stopKeeperProcess()
@@ -877,6 +917,9 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       // 卡片上的手动刷新同样要通知宿主（issue #28）：模型选择器不会自己重拉。
       announceCatalog()
       const models = catalog.current()
+      if (outcome?.anySucceeded === true && outcome.models.length > 0 && models.length > 0) {
+        persistModelsSnapshot(models, outcome.snapshotScope)
+      }
       return {
         models: models.length,
         benefit: models.filter(model => isBenefitModel(model.id)).length,
@@ -942,11 +985,13 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
   })
 
   let stopped = false
+  let usageReloadTimer: ReturnType<typeof setInterval> | undefined
   ctx.effect(() => () => {
     stopped = true
     queue.dispose()
-    // 账本落盘再关：不然最后几秒的用量会随进程一起丢。
-    void usage.flush().catch(() => {})
+    if (usageReloadTimer !== undefined) clearInterval(usageReloadTimer)
+    // 停止读盘并落最后一次账：不然最后几秒的用量会随进程一起丢。
+    void usage.dispose().catch(() => {})
     void shim.close().catch(() => {})
   })
 
@@ -984,6 +1029,9 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       )
       // 目录真的变了才广播（issue #28）：失败的一轮保留旧目录、签名不变，不打扰前端。
       announceCatalog()
+      if (outcome.anySucceeded && outcome.models.length > 0 && catalog.current().length > 0) {
+        persistModelsSnapshot(catalog.current(), outcome.snapshotScope)
+      }
       if (outcome.anySucceeded) {
         const free = outcome.models.filter(model => model.benefit === true).length
         ctx.logger.debug(
@@ -1217,10 +1265,21 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     // 每次请求实时读：用户在设置里改了覆盖值，不必等下一轮模型发现就生效。
     contextWindowOverrides: () => current().contextWindowOverrides,
     waitInQueue: () => current().queueWaitUntilReady === true,
+    anthropicModel: () => current().anthropicModel,
+    visionModel: () => current().visionModel,
+    transportEncrypt: () => current().transportEncrypt === true,
   })
 
   // 账本懒加载：读盘失败/文件不存在都不影响插件启动。
   void usage.load().catch(() => {})
+
+  // 长驻宿主还要吸收 headless / CLI / 其他实例写到同一账本的更新，不能只停在启动快照。
+  // tracker 内部保证初始 load 与 reload 不竞态、慢 reload 单飞，定时器不拖住进程退出。
+  const USAGE_RELOAD_MS = 15_000
+  usageReloadTimer = setInterval(() => {
+    void usage.reloadFromDiskMerging().catch(() => {})
+  }, USAGE_RELOAD_MS)
+  usageReloadTimer.unref?.()
 
   // 启动引导：shim 起来 → 注册 provider → 首轮发现，整条链作为 apply 的返回值等待
   // （issue #13）。一次性宿主（--list-models、headless 任务）在 profile 加载完立即
@@ -1258,6 +1317,7 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
         catalog,
         enabledModels,
         retryPolicy: current().retryPolicy,
+        apiProtocol: current().apiProtocol,
         resolveAttachments: () => ctx.get('attachments'),
       })
 

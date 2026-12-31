@@ -12,7 +12,7 @@ import { CodeArtsPluginCard } from './CodeArtsPluginCard.tsx'
 import type { CodeArtsPluginCardInjected } from './CodeArtsPluginCard.tsx'
 import { CodeArtsCreditDock } from './CodeArtsCreditDock.tsx'
 import { CodeArtsSessionSection } from './CodeArtsSessionSection.tsx'
-import { CodeArtsComposerHint, pickComposerHint } from './CodeArtsComposerHint.tsx'
+import { CodeArtsComposerHint, registerLiveComposerHint } from './CodeArtsComposerHint.tsx'
 import { CodeArtsQueueAction } from './CodeArtsQueueAction.tsx'
 import { startLive } from './live-store.ts'
 import { CodeArtsPanelIcon, CodeArtsPanelPage } from './CodeArtsPanel.tsx'
@@ -345,16 +345,18 @@ export function apply(ctx: ClientContext): void {
       console.error('[dsh-codearts] session panel slot unavailable:', error)
     }
 
-    // 输入框空白时的行内提示：未登录 / 登录过期 / 上游排队。
+    // 输入框空白时的行内提示：未登录 / 登录过期 / 上游排队 / 全账号限流倒计时。
     try {
       liveSlots.push(ctx.slots.inject('conversation.input.placeholder', () => {
         try {
-          return ctx.slots.register({
+          return registerLiveComposerHint(select => ctx.slots.register({
             name: 'conversation.input.placeholder',
-            select: () => pickComposerHint(t),
+            // 类型变化时才重注册；独立优先级避免与同优先级条目发生尾部漂移。
+            priority: -100,
+            select,
             locale: namespace,
             inject: () => ({ t }),
-          }, CodeArtsComposerHint)
+          }, CodeArtsComposerHint))
         } catch (error: unknown) {
           console.error('[dsh-codearts] composer placeholder unavailable:', error)
           return () => {}

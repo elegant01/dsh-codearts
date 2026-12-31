@@ -22,6 +22,7 @@ import {
   type CodeArtsModelInfo,
 } from './catalog.ts'
 import { fetchModels, type ModelSource } from './upstream.ts'
+import { loadModelsSnapshot } from './model-snapshot.ts'
 import type { CodeArtsAccountStore } from './auth.ts'
 
 export interface AccountDiscovery {
@@ -34,6 +35,8 @@ export interface AccountDiscovery {
 }
 
 export interface DiscoveryOutcome {
+  /** 本轮开始时的快照作用域；手工账号包含 token 代际，避免中途换号错绑。 */
+  snapshotScope: readonly string[]
   /** 合并所有账号后的目录（已去重、已排序、已钳制上限）。 */
   models: readonly CodeArtsModelInfo[]
   /** 逐账号的结果，含失败原因。 */
@@ -55,6 +58,7 @@ export async function discoverModels(
   contextWindowOverrides?: Readonly<Record<string, number>>,
 ): Promise<DiscoveryOutcome> {
   const ids = await store.ids()
+  const snapshotScope = await store.modelSnapshotScope()
   const accounts: AccountDiscovery[] = []
   for (const id of ids) {
     if (signal?.aborted === true) break
@@ -97,7 +101,18 @@ export async function discoverModels(
   const ok = accounts.filter(account => account.ok)
   // 并集：一个账号能看到某模型，就把它展示出来（能否真正调用由上游决定）。
   const models = mergeModelLists(ok.map(account => account.models))
-  return { models, accounts, anySucceeded: ok.length > 0 }
+  return { snapshotScope, models, accounts, anySucceeded: ok.length > 0 }
+}
+
+/** 目录与福利集合必须一起提交；名字只看提交后的福利集合。 */
+function commitCatalogModels(catalog: CodeArtsCatalog, models: readonly CodeArtsModelInfo[]): void {
+  setDiscoveredBenefitModels(models.filter(model => model.benefit === true).map(model => model.id))
+  // 福利模型的 id 也可能同时出现在内置 / agent 两路里，只看单条 model.benefit 会漏标。
+  // 宿主模型下拉只渲染文字，倍率与福利尾巴要在这里统一重建，快照恢复也走同一入口。
+  catalog.set(models.map(model => ({
+    ...model,
+    name: modelDisplayName(model.name, isBenefitModel(model.id), model.ratio),
+  })))
 }
 
 /**
@@ -122,16 +137,20 @@ export async function refreshCatalog(
     account.ok && account.errors.some(error => error.source === 'thinking'),
   )
   const models = thinkingFailed ? carryKnownThinking(catalog.current(), carriedWindows) : carriedWindows
-  // 福利名单取所有成功账号的并集：漏标一次就是一次 InferHub.002002009.404。
-  setDiscoveredBenefitModels(models.filter(model => model.benefit === true).map(model => model.id))
-  // 名字必须按**提交后**的福利集合来定：福利模型的 id 也可能同时出现在内置 / agent 两路里，
-  // 只看单条 model.benefit 会漏标。宿主模型下拉只渲染文字，「 · x0.18 · 福利」
-  // 这类尾巴就是它唯一能看见的倍率与福利标记。
-  catalog.set(
-    models.map(model => {
-      const benefit = isBenefitModel(model.id)
-      return { ...model, name: modelDisplayName(model.name, benefit, model.ratio) }
-    }),
-  )
+  commitCatalogModels(catalog, models)
   return outcome
+}
+
+/** 冷启动发现完成前恢复同账号集合的近期快照；失败时不改当前目录。 */
+export async function restoreCatalogSnapshot(
+  store: CodeArtsAccountStore,
+  catalog: CodeArtsCatalog,
+  file?: string,
+  now?: number,
+): Promise<boolean> {
+  const snapshot = loadModelsSnapshot(await store.modelSnapshotScope(), file, now)
+  if (snapshot === null) return false
+  // 福利集合与名字必须一起恢复，否则聊天会漏掉 maas_type，或残留上一个账号的标记。
+  commitCatalogModels(catalog, snapshot.models)
+  return true
 }

@@ -85,6 +85,78 @@ describe('concurrency cap', () => {
   })
 })
 
+describe('upstream rate-limit retry deadline', () => {
+  it('uses the soonest absolute cooldown only when every eligible account is cooling', () => {
+    const clockRef = clock()
+    const pool = new CodeArtsAccountPool(['a', 'b'], { maxConcurrent: 1, now: clockRef.now })
+    pool.cooldown('a', 30_000, 'rate limited', 'rate')
+    pool.cooldown('b', 12_000, 'rate limited', 'rate')
+
+    expect(pool.upstreamRateLimitRetryAt()).toBe(clockRef.now() + 12_000)
+    clockRef.advance(12_001)
+    // b 已解冻，立刻就有可选账号，不应继续展示 a 的冷却时间。
+    expect(pool.upstreamRateLimitRetryAt()).toBeUndefined()
+    clockRef.advance(18_000)
+    expect(pool.upstreamRateLimitRetryAt()).toBeUndefined()
+  })
+
+  it('does not label IAM, credit, server or ordinary error cooldowns as upstream rate limits', () => {
+    const pool = poolOf(['a'])
+    pool.cooldown('a', 30_000, 'IAM refresh failed')
+    expect(pool.upstreamRateLimitRetryAt()).toBeUndefined()
+    pool.cooldown('a', 30_000, 'credit exhausted')
+    expect(pool.upstreamRateLimitRetryAt()).toBeUndefined()
+    pool.cooldown('a', 30_000, 'upstream 500')
+    expect(pool.upstreamRateLimitRetryAt()).toBeUndefined()
+
+    pool.cooldown('a', 30_000, 'gateway rate', 'rate')
+    expect(pool.upstreamRateLimitRetryAt()).toBe(pool.get('a')?.coolUntil)
+    pool.noteError('a', 1, 30_000, 'ordinary error')
+    expect(pool.upstreamRateLimitRetryAt()).toBeUndefined()
+    pool.cooldown('a', 30_000, 'soft rate', 'rate')
+    pool.noteSuccess('a')
+    expect(pool.upstreamRateLimitRetryAt()).toBeUndefined()
+  })
+
+  it('does not report capped or healthy accounts as rate limited', () => {
+    const capped = poolOf(['a', 'b'])
+    capped.noteConcurrencyCap('a')
+    capped.noteConcurrencyCap('b')
+    expect(capped.pick()).toBe('a')
+    expect(capped.upstreamRateLimitRetryAt()).toBeUndefined()
+
+    const mixed = poolOf(['a', 'b'])
+    mixed.cooldown('a', 30_000, 'rate limited', 'rate')
+    mixed.noteConcurrencyCap('b')
+    expect(mixed.pick()).toBe('b')
+    expect(mixed.upstreamRateLimitRetryAt()).toBeUndefined()
+
+    const busy = poolOf(['a', 'b'], 1)
+    busy.cooldown('a', 30_000, 'rate limited', 'rate')
+    expect(busy.acquire('b')).toBe(true)
+    expect(busy.pick()).toBeUndefined()
+    expect(busy.upstreamRateLimitRetryAt()).toBeUndefined()
+  })
+
+  it('ignores disabled and paused accounts instead of inventing a recovery time', () => {
+    const pool = poolOf(['a', 'b', 'c'])
+    pool.cooldown('a', 30_000, 'rate limited', 'rate')
+    pool.cooldown('b', 12_000, 'rate limited', 'rate')
+    pool.cooldown('c', 8_000, 'disabled')
+    pool.disable('c', 'credential rejected')
+    pool.setPaused(['a'])
+
+    expect(pool.upstreamRateLimitRetryAt()).toBe(pool.get('b')?.coolUntil)
+    pool.setPaused(['a', 'b'])
+    expect(pool.upstreamRateLimitRetryAt()).toBeUndefined()
+
+    const pausedOnly = poolOf(['a'])
+    pausedOnly.cooldown('a', 30_000, 'rate limited', 'rate')
+    pausedOnly.setPaused(['a'])
+    expect(pausedOnly.upstreamRateLimitRetryAt()).toBeUndefined()
+  })
+})
+
 // issue #16：上游槽位随套餐不同（个人档 3、企业档 5），上限要能运行中调整。
 describe('live concurrency updates', () => {
   it('applies a new cap to every account without rebuilding the pool', () => {

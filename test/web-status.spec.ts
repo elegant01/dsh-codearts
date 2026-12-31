@@ -549,6 +549,26 @@ describe('GET /api/codearts/status', () => {
     expect(res.status).toBe(200)
   })
 
+  it('returns the absolute retry deadline through the host-admitted trusted-domain route', async () => {
+    await store.upsert(credential('uid-a'))
+    const retryAt = Date.now() + 12_345
+    const scoped = mountRoutes({
+      store,
+      models: () => [],
+      rateLimitRetryAt: () => retryAt,
+    })
+    const res = await call(
+      scoped.get(CODEARTS_STATUS_PATH)!,
+      GET,
+      CODEARTS_STATUS_PATH,
+      { host: 'dsh.example.com', origin: 'https://dsh.example.com' },
+      undefined,
+      '127.0.0.1',
+    )
+    expect(res.status).toBe(200)
+    expect(res.body?.rateLimitRetryAt).toBe(retryAt)
+  })
+
   // 底部那一行要把倍率印成**独立的一段**（`Model X · x0.18`），所以模型条目除了带
   // 尾巴的名字，还得给一份算好的倍率；福利模型恒为 x0.00，上游没给倍率的则缺席。
   it('carries a formatted ratio per model for the composer line', async () => {
@@ -556,15 +576,15 @@ describe('GET /api/codearts/status', () => {
     const scoped = mountRoutes({
       store,
       models: () => [
-        { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash · x0.00 · 福利', contextWindow: 1, maxTokens: 1, supportsImages: false },
-        { id: 'GLM-5.2', name: 'GLM-5.2 · x0.70', contextWindow: 1, maxTokens: 1, supportsImages: false, ratio: '0.7x' },
+        { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash · x0.00 · 福利', contextWindow: 1, maxTokens: 1, supportsImages: false, nightDiscount: true },
+        { id: 'GLM-5.2', name: 'GLM-5.2 · x0.70', contextWindow: 1, maxTokens: 1, supportsImages: false, ratio: '0.7x', nightDiscount: true },
         { id: 'Qwen3-VL-235B', name: 'Qwen3-VL-235B', contextWindow: 1, maxTokens: 1, supportsImages: false },
       ],
     })
     const res = await call(scoped.get(CODEARTS_STATUS_PATH)!, 'GET', CODEARTS_STATUS_PATH)
     expect(res.body?.models).toEqual([
       { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash · x0.00 · 福利', ratio: 'x0.00' },
-      { id: 'GLM-5.2', name: 'GLM-5.2 · x0.70', ratio: 'x0.70' },
+      { id: 'GLM-5.2', name: 'GLM-5.2 · x0.70', ratio: 'x0.70', nightDiscount: true },
       { id: 'Qwen3-VL-235B', name: 'Qwen3-VL-235B' },
     ])
     clearBenefitBlocked()
@@ -715,6 +735,7 @@ describe('/api/codearts/dock', () => {
       autoClaim: false,
       keepAliveDaemon: false,
       queueWait: false,
+      transportEncrypt: false,
     })
   })
 
@@ -1061,8 +1082,8 @@ describe('POST /api/codearts/refresh-models', () => {
   })
 
   const benefitCatalog = [
-    { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash · x0.00 · 福利', contextWindow: 128_000, maxTokens: 8_000, supportsImages: true },
-    { id: 'GLM-5.2', name: 'GLM-5.2 · x0.70', contextWindow: 128_000, maxTokens: 8_000, supportsImages: true, ratio: '0.7x' },
+    { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash · x0.00 · 福利', contextWindow: 128_000, maxTokens: 8_000, supportsImages: true, nightDiscount: true },
+    { id: 'GLM-5.2', name: 'GLM-5.2 · x0.70', contextWindow: 128_000, maxTokens: 8_000, supportsImages: true, ratio: '0.7x', nightDiscount: true },
   ]
 
   function refreshHandler(refreshModels?: () => Promise<{ models: number; benefit: number; refreshed: boolean }>): Handler {
@@ -1080,10 +1101,11 @@ describe('POST /api/codearts/refresh-models', () => {
     expect(refreshModels).toHaveBeenCalledOnce()
     expect(res.status).toBe(200)
     expect(res.body).toMatchObject({ ok: true, models: 2, benefit: 1, refreshed: true })
-    const choices = (res.body?.selection as { choices: { id: string; benefit?: boolean; blocked?: boolean; ratio?: string; supportsImages?: boolean; error?: string }[] }).choices
+    const choices = (res.body?.selection as { choices: { id: string; benefit?: boolean; blocked?: boolean; ratio?: string; nightDiscount?: boolean; supportsImages?: boolean; error?: string }[] }).choices
     // 福利模型不论上游给的 credit，倍率一律是 x0.00；普通模型照抄上游。
     expect(choices.find(c => c.id === 'glm-5.3-flash')).toMatchObject({ benefit: true, blocked: false, ratio: 'x0.00' })
-    expect(choices.find(c => c.id === 'GLM-5.2')).toMatchObject({ benefit: false, ratio: 'x0.70' })
+    expect(choices.find(c => c.id === 'glm-5.3-flash')?.nightDiscount).toBeUndefined()
+    expect(choices.find(c => c.id === 'GLM-5.2')).toMatchObject({ benefit: false, ratio: 'x0.70', nightDiscount: true })
     // 识图能力透传给卡片（挂「识图」Tag 用）。
     expect(choices.find(c => c.id === 'GLM-5.2')).toMatchObject({ supportsImages: true })
     // 异常原因透传给卡片（挂「异常」Tag，悬浮显示）。

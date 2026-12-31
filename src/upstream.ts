@@ -16,6 +16,15 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { Readable } from 'node:stream'
 import { signRequest, type SignCredential } from './signer.ts'
+import { normalizeOpenAIChatBody } from './normalize.ts'
+import {
+  discardTransportSessionKey,
+  decryptResponseStream,
+  encryptChatBody,
+  isEncryptedResponse,
+  obtainTransportSessionKey,
+  sessionKeyUsable,
+} from './transport-security.ts'
 import {
   backfillParams,
   isBenefitModel,
@@ -23,6 +32,7 @@ import {
   markModelUnavailable,
   mergeModelLists,
   type CodeArtsModelInfo,
+  type CodeArtsModelUpstreamSource,
 } from './catalog.ts'
 
 export const SNAP_HOST = 'https://snap-access.cn-north-4.myhuaweicloud.com'
@@ -83,6 +93,8 @@ export type ChatResult = ChatResultOk | ChatResultErr
 
 /** 给 shim 用的凭证（来自 credentialStore.resolve）。 */
 export interface CodeArtsResolved {
+  /** 非敏感的本地账号 id，用于清除对应传输密钥。 */
+  accountId?: string
   token: string
   accessKeyId?: string
   secretAccessKey?: string
@@ -102,6 +114,7 @@ const STATIC_MODEL_MAP: Record<string, string> = {
   'deepseek-v4-flash': 'deepseek-v4-flash-0731',
   'deepseek-v4-pro': 'deepseek-v4-pro-0813',
   'glm-5.3-flash': 'glm-5.3-flash',
+  'glm-5.4': 'GLM-5.4',
 }
 
 export function canonicalModel(id: string): string {
@@ -588,6 +601,10 @@ export interface PreparedChatBody {
    * 不会出现「守卫说 40 万、报错说 39 万」的漂移。
    */
   promptTokens: number
+  /** Extra unsiged headers to add after signing (e.g. forwarded Anthropic version). */
+  extraHeaders?: Readonly<Record<string, string>>
+  /** 可选 SM4-GCM 传输加密；缺省保持原有明文协议。 */
+  transportEncrypt?: boolean
 }
 
 /**
@@ -610,14 +627,22 @@ export interface PreparedChatBody {
  * @param contextWindow 该模型的上下文窗口（来自 catalog）。传 0 表示不知道，
  *   此时只做上限钳制、不做「装不下」判断。
  */
-export function prepareChatBody(rawJson: string, contextWindow = 0): PreparedChatBody {
-  let parsed: Record<string, unknown> = {}
+export function prepareChatBody(
+  rawJson: string,
+  contextWindow = 0,
+  extraHeaders?: Readonly<Record<string, string>>,
+): PreparedChatBody {
+  const withExtra = extraHeaders === undefined ? {} : { extraHeaders }
+  let rawParsed: Record<string, unknown> = {}
   try {
-    parsed = JSON.parse(rawJson) as Record<string, unknown>
+    rawParsed = JSON.parse(rawJson) as Record<string, unknown>
   } catch {
     // 解析失败仍拼一个最小请求，让上游自己报错
-    return { url: `${SNAP_HOST}${EP_CHAT}`, body: rawJson, model: '', chatId: '', promptTokens: 0 }
+    return { url: `${SNAP_HOST}${EP_CHAT}`, body: rawJson, model: '', chatId: '', promptTokens: 0, ...withExtra }
   }
+  // Shared with the Anthropic transform output: developer role, max_completion_tokens,
+  // reasoning_effort aliases and object-form tool_choice.
+  const parsed = normalizeOpenAIChatBody(rawParsed).body
   const model = typeof parsed.model === 'string' ? canonicalModel(parsed.model) : ''
   const chatId = conversationChatId(parsed)
 
@@ -667,6 +692,7 @@ export function prepareChatBody(rawJson: string, contextWindow = 0): PreparedCha
           model,
           chatId,
           promptTokens,
+          ...withExtra,
           error: `上下文放不下：${model} 的窗口是 ${contextWindow} tokens，本次请求（含 ${Array.isArray(body.messages) ? body.messages.length : 0} 条消息与工具定义）估算约 ${promptTokens} tokens，剩余不足 ${MIN_USEFUL_OUTPUT_TOKENS} tokens 的生成余量。请新建会话或改用上下文更大的模型；如果目录里的窗口值不准，可在设置里覆盖该模型的 contextWindow。`,
         }
       }
@@ -690,7 +716,7 @@ export function prepareChatBody(rawJson: string, contextWindow = 0): PreparedCha
   body.chat_id = chatId
   body.prompt_cache_key = chatId
   body.tool_stream = true
-  return { url: `${SNAP_HOST}${EP_CHAT}`, body: JSON.stringify(body), model, chatId, promptTokens }
+  return { url: `${SNAP_HOST}${EP_CHAT}`, body: JSON.stringify(body), model, chatId, promptTokens, ...withExtra }
 }
 
 /**
@@ -1104,6 +1130,103 @@ function openAIDone(): Uint8Array {
 }
 
 /**
+ * SM4 开启时的独立出网分支。任何失败都抛给调用方变成请求错误，绝不在这里
+ * 改发明文。仅上游明确返回密钥过期时，才重新协商并重放一次**密文**请求。
+ */
+async function dispatchEncryptedChat(
+  credential: CodeArtsResolved,
+  prepared: {
+    url: string
+    body: string
+    model: string
+    chatId?: string
+    extraHeaders?: Readonly<Record<string, string>>
+  },
+  benefit: boolean,
+  signal?: AbortSignal,
+): Promise<Response> {
+  if (!credential.accessKeyId || !credential.secretAccessKey) {
+    throw new Error('当前账号缺少 AK/SK，无法协商 SM4-GCM 会话密钥；未发送聊天请求')
+  }
+  const signCred: SignCredential & { accountId?: string } = {
+    accessKeyId: credential.accessKeyId,
+    secretAccessKey: credential.secretAccessKey,
+    securityToken: credential.securityToken,
+    accountId: credential.accountId,
+  }
+  const origin = new URL(prepared.url).origin
+  const pathname = new URL(prepared.url).pathname
+  const sendKeyExchange: Parameters<typeof obtainTransportSessionKey>[1] = (req, body, transportSignal) =>
+    dispatch(req, body, transportSignal)
+  let key = await obtainTransportSessionKey(signCred, sendKeyExchange, origin, signal).catch(error => {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(`SM4-GCM 密钥协商失败；未发送聊天请求，也未回退明文：${message}`)
+  })
+
+  const send = async (): Promise<Response> => {
+    if (!sessionKeyUsable(key)) {
+      throw new Error('SM4-GCM 协商密钥已过期或有效期不足；未发送聊天请求')
+    }
+    const encrypted = encryptChatBody(prepared.body, key, 'POST', pathname)
+    const payload = Buffer.from(encrypted.body)
+    const req = new Request(prepared.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: payload,
+    })
+    signRequest(req, payload, signCred)
+    // 与官方客户端一致，业务头与加密参数在签名后追加；签名覆盖的是密文载荷。
+    req.headers.set('Accept', 'text/event-stream')
+    if (credential.token !== '') req.headers.set('x-auth-token', credential.token)
+    req.headers.set('app-id', 'CodeAgent3.0')
+    req.headers.set('is_confidential', 'false')
+    if (benefit) req.headers.set('maas_type', 'benefit')
+    if (prepared.chatId) {
+      req.headers.set('Chat-Id', prepared.chatId)
+      req.headers.set('Session-Id', sessionIdFor(prepared.chatId))
+    }
+    if (prepared.extraHeaders !== undefined) {
+      for (const [name, value] of Object.entries(prepared.extraHeaders)) {
+        if (value !== '') req.headers.set(name, value)
+      }
+    }
+    for (const [name, value] of Object.entries(encrypted.headers)) req.headers.set(name, value)
+    try {
+      return await dispatch(req, payload, signal)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      throw new Error(`SM4-GCM 请求发送失败；未重放请求或降级明文，以避免重复生成：${message}`)
+    }
+  }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let response = await send()
+    if (response.ok) {
+      if (isEncryptedResponse(response)) response = decryptResponseStream(response, key)
+      return response
+    }
+    const text = await response.text().catch(() => '')
+    const keyExpired = /ENCRYPT_(?:KEY_)?(?:SESSION_)?EXPIRED/i.test(text)
+      || /encrypt(?:ion)?[^\n]{0,100}(?:key|session)[^\n]{0,100}expired/i.test(text)
+    if (attempt === 0 && keyExpired) {
+      // 明确的密钥过期说明上游拒绝了本次密文；允许重新协商后再发密文一次。
+      discardTransportSessionKey(signCred)
+      key = await obtainTransportSessionKey(signCred, sendKeyExchange, origin, signal).catch(error => {
+        const message = error instanceof Error ? error.message : String(error)
+        throw new Error(`SM4-GCM 密钥已过期且重新协商失败；未回退明文：${message}`)
+      })
+      continue
+    }
+    return new Response(text, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    })
+  }
+  throw new Error('SM4-GCM 请求未发出')
+}
+
+/**
  * 把上游累计快照 SSE 转换成 OpenAI 增量流。
  *
  * 上游行为（reverse-engineering.md §5）：
@@ -1114,7 +1237,14 @@ function openAIDone(): Uint8Array {
  */
 export async function chatStream(
   credential: CodeArtsResolved,
-  prepared: { url: string; body: string; model: string; chatId?: string },
+  prepared: {
+    url: string
+    body: string
+    model: string
+    chatId?: string
+    extraHeaders?: Readonly<Record<string, string>>
+    transportEncrypt?: boolean
+  },
   signal?: AbortSignal,
 ): Promise<ChatResult> {
   const traceId = randomTraceId()
@@ -1127,8 +1257,8 @@ export async function chatStream(
     headers: {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': traceId,
       'X-Language': 'zh-cn',
       'app-id': 'CodeAgent3.0',
@@ -1153,17 +1283,32 @@ export async function chatStream(
     req.headers.set('Chat-Id', prepared.chatId)
     req.headers.set('Session-Id', sessionIdFor(prepared.chatId))
   }
+  if (prepared.extraHeaders !== undefined) {
+    for (const [name, value] of Object.entries(prepared.extraHeaders)) {
+      if (value !== '') req.headers.set(name, value)
+    }
+  }
 
   let resp: Response
   try {
-    resp = await dispatch(req, bodyBuf, signal)
+    resp = prepared.transportEncrypt === true
+      ? await dispatchEncryptedChat(credential, prepared, benefit, signal)
+      : await dispatch(req, bodyBuf, signal)
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
+    const base = err instanceof Error ? err.message : String(err)
+    const cause = err instanceof Error && err.cause !== undefined
+      ? ` (${err.cause instanceof Error ? err.cause.message : String(err.cause)})`
+      : ''
+    const message = `${base}${cause}`
     // 用户点「停止生成」会让 fetch 抛 AbortError，它也会走到这里。那不是上游故障，
     // 绝不能归类成 'server' —— 调用方会据此把账号判为故障（冷却/停用），于是「打断
     // 一次」就变成「这个账号三十秒内不可用」。调用方仍必须先看 signal.aborted。
     if (signal?.aborted === true) {
       return { ok: false, kind: 'client', status: 0, message: 'aborted by client' }
+    }
+    if (prepared.transportEncrypt === true) {
+      // client 类不会进入 shim 的换号/5xx 重试，防止已出网请求被盲目重放。
+      return { ok: false, kind: 'client', status: 400, message: `SM4-GCM 传输加密失败（fail-closed）：${message}` }
     }
     return { ok: false, kind: 'server', status: 0, message }
   }
@@ -1171,7 +1316,13 @@ export async function chatStream(
     const text = await resp.text().catch(() => '')
     if (isBenefitMissing('', text)) markBenefitBlocked(prepared.model)
     if (isModelNotAccessible(text)) markModelUnavailable(prepared.model, modelUnavailableReasonText(text.slice(0, 200)))
-    return { ok: false, kind: classify(resp.status, text), status: resp.status, message: text.slice(0, 400) }
+    return {
+      ok: false,
+      // 加密请求已经出网；除明确的密钥过期密文重试外，不交给 shim 做 5xx/换号重放。
+      kind: prepared.transportEncrypt === true ? 'client' : classify(resp.status, text),
+      status: resp.status,
+      message: text.slice(0, 400),
+    }
   }
 
   const model = prepared.model
@@ -1334,7 +1485,7 @@ export async function fetchCallerIdentity(
  * 模型清单的来源。前三路是目录本身（任一路失败都不阻断，只有三路全失败才算失败），
  * `thinking` 只是目录之上的可选增强：它失败时模型照常可用，只是没有思考档位选择器。
  */
-export type ModelSource = 'builtin' | 'benefit' | 'agent' | 'thirdparty' | 'thinking'
+export type ModelSource = CodeArtsModelUpstreamSource | 'thinking'
 
 export interface ModelDiscoveryResult {
   /** 合并后的清单（已去重、已排序）。 */
@@ -1364,7 +1515,7 @@ export async function signedGet(
       'Content-Type': 'application/json',
       'X-Language': 'zh-cn',
       ...(agentType === undefined ? {} : { 'Agent-Type': agentType }),
-      'X-Security-Token': credential.securityToken,
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
     },
   })
   if (credential.accessKeyId && credential.secretAccessKey) {
@@ -1431,6 +1582,29 @@ function creditRatioOf(record: Record<string, unknown>): string | undefined {
   return match === null ? undefined : `${match[1]}x`
 }
 
+function ratioNumber(entry: Record<string, unknown>): number | undefined {
+  const match = /^\s*(\d+(?:\.\d+)?)\s*x\s*$/i.exec(firstString(entry.ratio_display))
+  return match === null ? undefined : Number(match[1])
+}
+
+/**
+ * `credit[]` 里是否存在比基准档严格更低的时段倍率。基准档与 `creditRatioOf`
+ * 使用同一套取值顺序；这里只判断优惠是否存在，不推算时区或当前是否生效。
+ */
+export function hasOffPeakDiscount(record: Record<string, unknown>): boolean {
+  const credits = asArray(record.credit).map(asRecord)
+  if (credits.length < 2) return false
+  const base = credits.find(entry => entry.time_slot_id === 'default')
+    ?? credits.find(entry => entry.time_slot_id === null || entry.time_slot_id === undefined)
+    ?? credits[0]
+  const baseValue = base === undefined ? undefined : ratioNumber(base)
+  if (baseValue === undefined) return false
+  return credits.some(entry => {
+    const value = ratioNumber(entry)
+    return value !== undefined && value < baseValue
+  })
+}
+
 /**
  * 内置模型：`GET /v1/model/builtin`（`Agent-Type: PromptCenter`）。
  * 实测响应 `{ count, builtinModels: [{ model_id, model_name, model_desc,
@@ -1447,10 +1621,11 @@ async function fetchBuiltinModels(
   const out: CodeArtsModelInfo[] = []
   for (const raw of asArray(body.builtinModels)) {
     const model = asRecord(raw)
-    if (model.enable === false) continue
+    if (model.enable === false || model.display_enabled === false) continue
     const id = firstString(model.model_id, model.model_name)
     if (id === '') continue
     const ratio = creditRatioOf(model)
+    const nightDiscount = hasOffPeakDiscount(model)
     // 「上游真给了这个窗口」要在这里记下：后面 backfillParams 会把 0 补成参数表里的值，
     // 那时就分不出是上游给的还是我们兜的（issue #9 的遗留项）。
     const contextWindow = positive(model.context_window)
@@ -1462,6 +1637,9 @@ async function fetchBuiltinModels(
       maxTokens: positive(model.max_tokens),
       supportsImages: model.supports_images === true,
       ...(ratio === undefined ? {} : { ratio }),
+      ...(nightDiscount ? { nightDiscount: true } : {}),
+      upstream: model,
+      upstreamSource: 'builtin',
     })
   }
   return out
@@ -1490,6 +1668,7 @@ async function fetchBenefitModels(
     if (id === '') continue
     // 福利模型的上游 credit 照样记下（展示层强制 x0.00），别把原始事实丢掉。
     const ratio = creditRatioOf(model)
+    const nightDiscount = hasOffPeakDiscount(model)
     const contextWindow = positive(model.context_window)
     out.push({
       id,
@@ -1499,6 +1678,9 @@ async function fetchBenefitModels(
       maxTokens: positive(model.max_tokens),
       supportsImages: model.supports_images === true,
       ...(ratio === undefined ? {} : { ratio }),
+      ...(nightDiscount ? { nightDiscount: true } : {}),
+      upstream: model,
+      upstreamSource: 'benefit',
       benefit: true,
     })
   }
@@ -1565,6 +1747,7 @@ async function fetchAgentModels(
     if (id === '') continue
     // 实测 credit 挂在条目顶层；params 里也试一把，免得上游换位置就整列消失。
     const ratio = creditRatioOf(model) ?? creditRatioOf(params)
+    const nightDiscount = hasOffPeakDiscount(model) || hasOffPeakDiscount(params)
     const contextWindow = positive(params.context_window)
     out.push({
       id,
@@ -1576,6 +1759,9 @@ async function fetchAgentModels(
       maxTokens: positive(params.max_tokens) || positive(params.output_context_window),
       supportsImages: model.supports_images === true,
       ...(ratio === undefined ? {} : { ratio }),
+      ...(nightDiscount ? { nightDiscount: true } : {}),
+      upstream: model,
+      upstreamSource: 'agent',
     })
   }
   return out
@@ -1643,6 +1829,7 @@ async function fetchThirdPartyModels(
     const id = firstString(flat.model_id, item.model_id, item.model_alias, flat.service_name, flat.third_party_model)
     if (id === '') continue
     const ratio = creditRatioOf(item) ?? creditRatioOf(flat)
+    const nightDiscount = hasOffPeakDiscount(item) || hasOffPeakDiscount(flat)
     const contextWindow = positive(flat.context_window)
     out.push({
       id,
@@ -1652,6 +1839,9 @@ async function fetchThirdPartyModels(
       maxTokens: positive(flat.max_tokens) || positive(flat.output_context_window),
       supportsImages: item.supports_images === true || flat.supports_images === true,
       ...(ratio === undefined ? {} : { ratio }),
+      ...(nightDiscount ? { nightDiscount: true } : {}),
+      upstream: item,
+      upstreamSource: 'thirdparty',
     })
   }
   return out
@@ -1680,8 +1870,8 @@ async function fetchThinkingVariants(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': randomTraceId(),
       'X-Language': 'zh-cn',
       'Agent-Type': 'PromptCenter',
@@ -1746,8 +1936,8 @@ export async function fetchQueueStatus(
     method: 'GET',
     headers: {
       'Content-Type': 'application/json',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': randomTraceId(),
       'X-Language': 'zh-cn',
     },
@@ -1792,8 +1982,8 @@ export async function clearQueueStatus(
     method: 'DELETE',
     headers: {
       'Content-Type': 'application/json',
-      'x-auth-token': credential.token,
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
       'x-snap-traceid': randomTraceId(),
       'X-Language': 'zh-cn',
     },
@@ -1942,7 +2132,8 @@ export async function claimBenefit(credential: CodeArtsResolved, abort?: AbortSi
     headers: {
       'Content-Type': 'application/json',
       'X-Language': 'zh-cn',
-      'X-Security-Token': credential.securityToken,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
     },
     body: bodyBuf,
   })
@@ -2052,9 +2243,9 @@ async function welfareRequest(
       'Content-Type': 'application/json',
       'X-Language': 'zh-cn',
       'x-snap-traceid': hex32(),
-      'x-auth-token': credential.token,
+      ...(credential.token === '' ? {} : { 'x-auth-token': credential.token }),
       'Agent-Type': 'PromptCenter',
-      'X-Security-Token': credential.securityToken,
+      ...(credential.securityToken === '' ? {} : { 'X-Security-Token': credential.securityToken }),
     },
     ...(body === undefined ? {} : { body }),
   })

@@ -33,7 +33,7 @@
  */
 
 import { existsSync, statSync } from 'node:fs'
-import { codeartsAccountsPath, CodeArtsAccountStore, type CodeArtsAccountSummary } from './auth.ts'
+import { AKSK_ACCOUNT_ID, codeartsAccountsPath, CodeArtsAccountStore, type CodeArtsAccountSummary } from './auth.ts'
 import { FALLBACK_CODEARTS_MODELS, isBenefitModel } from './catalog.ts'
 import { discoverModels } from './discovery.ts'
 import { fetchCallerIdentity } from './upstream.ts'
@@ -275,7 +275,7 @@ async function usage(jsonOutput: boolean): Promise<number> {
  */
 async function identity(jsonOutput: boolean, fix: boolean): Promise<number> {
   const accounts = await store()
-  const ids = await accounts.ids()
+  const ids = (await accounts.ids()).filter(id => id !== AKSK_ACCOUNT_ID)
   if (ids.length === 0) {
     if (jsonOutput) {
       process.stdout.write(JSON.stringify({

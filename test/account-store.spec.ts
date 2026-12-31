@@ -24,6 +24,11 @@ import {
   MANUAL_ACCOUNT_ID,
 } from '../src/auth.ts'
 import { OAuthTokenError } from '../src/oauth.ts'
+import {
+  acquireRefreshLock,
+  REFRESH_LOCK_WAIT_MS,
+  refreshLockPath,
+} from '../src/refresh-lock.ts'
 
 let dir: string
 let accountsPath: string
@@ -58,6 +63,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.useRealTimers()
   await rm(dir, { recursive: true, force: true })
 })
 
@@ -270,7 +276,7 @@ describe('per-account refresh', () => {
     expect(results.map(r => r?.token)).toEqual(['fresh', 'fresh', 'fresh'])
   })
 
-  it('a sign-in during an in-flight refresh is not overwritten by it', async () => {
+  it('a sign-in requested during an in-flight refresh waits for the lock and wins', async () => {
     let release: (value: unknown) => void = () => {}
     refreshTokenMock.mockImplementation(() => new Promise(resolve => { release = resolve }))
     const store = new CodeArtsAccountStore(accountsPath)
@@ -283,13 +289,100 @@ describe('per-account refresh', () => {
       await new Promise(resolve => setTimeout(resolve, 5))
     }
     expect(refreshTokenMock).toHaveBeenCalledTimes(1)
-    // 用户重新登录了：应当拿到新凭证，旧刷新不得回头盖掉它。
-    await store.upsert(credential('uid-a', { securityToken: 'brand-new-token', expiration: new Date(Date.now() + 24 * 3600 * 1000).toISOString() }))
+    // 网络刷新期间同一把锁也保护 UI/重登写入；重登排队并最终覆盖刷新结果。
+    const signingIn = store.upsert(credential('uid-a', { securityToken: 'brand-new-token', expiration: new Date(Date.now() + 24 * 3600 * 1000).toISOString() }))
     release(token({ userId: 'uid-a', securityToken: 'stale-refresh' }))
-    await pending
+    await Promise.all([pending, signingIn])
 
     expect((await store.credential('uid-a'))?.token).toBe('brand-new-token')
     expect(JSON.parse(await readFile(accountsPath, 'utf8')).accounts['uid-a'].token).toBe('brand-new-token')
+  })
+
+  it('serializes the network refresh itself across stores without losing the rotated token', async () => {
+    const first = new CodeArtsAccountStore(accountsPath)
+    const second = new CodeArtsAccountStore(accountsPath)
+    await first.upsert(credential('uid-a', soon()))
+    await second.ids()
+    let release: (value: unknown) => void = () => {}
+    let active = 0
+    let maxActive = 0
+    refreshTokenMock.mockImplementation(() => {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      expect(existsSync(refreshLockPath(dir))).toBe(true)
+      return new Promise(resolve => {
+        release = value => {
+          active -= 1
+          resolve(value)
+        }
+      })
+    })
+
+    const resolvingFirst = first.resolve('uid-a')
+    for (let i = 0; i < 200 && refreshTokenMock.mock.calls.length === 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    const resolvingSecond = second.resolve('uid-a')
+    release(token({ userId: 'uid-a', securityToken: 'fresh-shared', refreshToken: 'refresh-rotated-once' }))
+    const [a, b] = await Promise.all([resolvingFirst, resolvingSecond])
+
+    expect(refreshTokenMock).toHaveBeenCalledTimes(1)
+    expect(maxActive).toBe(1)
+    expect(a?.token).toBe('fresh-shared')
+    expect(b?.token).toBe('fresh-shared')
+    const stored = JSON.parse(await readFile(accountsPath, 'utf8')).accounts['uid-a']
+    expect(stored.token).toBe('fresh-shared')
+    expect(stored.refreshToken).toBe('refresh-rotated-once')
+    expect(stored.stale).toBeUndefined()
+  })
+
+  it('holds the same refresh lock during the direct stale-recovery path', async () => {
+    refreshTokenMock.mockImplementation(async () => {
+      expect(existsSync(refreshLockPath(dir))).toBe(true)
+      return token({ userId: 'uid-a', securityToken: 'revived', refreshToken: 'refresh-revived' })
+    })
+    const store = new CodeArtsAccountStore(accountsPath)
+    await store.upsert(credential('uid-a', { ...soon(), stale: true }))
+
+    const result = await store.keepAlive()
+
+    expect(result).toMatchObject({ checked: 1, refreshed: 1, needsLogin: [] })
+    const stored = JSON.parse(await readFile(accountsPath, 'utf8')).accounts['uid-a']
+    expect(stored.token).toBe('revived')
+    expect(stored.refreshToken).toBe('refresh-revived')
+    expect(stored.stale).toBeUndefined()
+  })
+
+  it('does not let an older refresh erase identity adopted while it was running', async () => {
+    const first = new CodeArtsAccountStore(accountsPath)
+    const second = new CodeArtsAccountStore(accountsPath)
+    await first.upsert(credential('', soon()), 'legacy')
+    await second.ids()
+    let release: (value: unknown) => void = () => {}
+    refreshTokenMock.mockImplementation(() => new Promise(resolve => { release = resolve }))
+    const refreshing = first.resolve('legacy')
+    for (let i = 0; i < 200 && refreshTokenMock.mock.calls.length === 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+
+    let adopted = false
+    const adopting = second.adoptIdentity('legacy', {
+      userId: 'uid-real', userName: 'alice', domainId: 'domain-real',
+    }).then(() => { adopted = true })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(adopted).toBe(false)
+    release(token({ userId: '', userName: '', securityToken: 'fresh-without-identity', refreshToken: 'refresh-identity-safe' }))
+    await Promise.all([refreshing, adopting])
+
+    const doc = JSON.parse(await readFile(accountsPath, 'utf8'))
+    expect(doc.accounts.legacy).toBeUndefined()
+    expect(doc.accounts['uid-real']).toMatchObject({
+      token: 'fresh-without-identity',
+      refreshToken: 'refresh-identity-safe',
+      userId: 'uid-real',
+      userName: 'alice',
+      domainId: 'domain-real',
+    })
   })
 })
 
@@ -348,10 +441,8 @@ describe('refresh token rotated by another writer', () => {
   }
 
   it('reloads the rotated token and succeeds instead of marking the account stale', async () => {
-    let calls = 0
-    refreshTokenMock.mockImplementation(async (_cfg: unknown, payload: { userId?: string }) => {
-      calls += 1
-      if (calls === 1) throw new OAuthTokenError('refresh', 400, USED)
+    refreshTokenMock.mockImplementation(async (_cfg: unknown, payload: { userId?: string; refreshToken?: string }) => {
+      if (payload.refreshToken === 'refresh-1') throw new OAuthTokenError('refresh', 400, USED)
       return token({ userId: payload.userId, securityToken: 'fresh' })
     })
     const store = new CodeArtsAccountStore(accountsPath)
@@ -360,10 +451,10 @@ describe('refresh token rotated by another writer', () => {
     await keeperRotated()
 
     const resolved = await store.resolve('uid-a')
+    expect(refreshTokenMock).toHaveBeenCalledTimes(1)
+    // 初始核代际已经拦下旧令牌，唯一一次就必须用 keeper 写的新令牌。
+    expect((refreshTokenMock.mock.calls[0]?.[1] as { refreshToken?: string }).refreshToken).toBe('refresh-a-new')
     expect(resolved?.token).toBe('fresh')
-    expect(refreshTokenMock).toHaveBeenCalledTimes(2)
-    // 第二次必须用 keeper 写的新令牌，而不是旧的那份。
-    expect((refreshTokenMock.mock.calls[1]?.[1] as { refreshToken?: string }).refreshToken).toBe('refresh-a-new')
     // 也不许把账号判死。
     expect(JSON.parse(await readFile(accountsPath, 'utf8')).accounts['uid-a'].stale).toBeUndefined()
     // 关键回归点：另一个账号刚被轮换出来的令牌不能被覆盖回旧的。
@@ -401,5 +492,34 @@ describe('refresh token rotated by another writer', () => {
     }
     const doc = JSON.parse(await readFile(accountsPath, 'utf8'))
     expect(doc.accounts['uid-a'].stale).toBe(true)
+  })
+
+  it('does not count a busy lock as a used-token failure and reports UI writes as busy', async () => {
+    refreshTokenMock.mockRejectedValue(new OAuthTokenError('refresh', 400, USED))
+    const store = new CodeArtsAccountStore(accountsPath)
+    await store.upsert(credential('uid-a', soon()))
+    await store.ids()
+    const release = await acquireRefreshLock(refreshLockPath(dir))
+    expect(release).toBeDefined()
+    vi.useFakeTimers()
+    try {
+      for (let round = 0; round < 3; round += 1) {
+        const pending = store.forceRefresh('uid-a')
+        await vi.advanceTimersByTimeAsync(REFRESH_LOCK_WAIT_MS + 200)
+        await expect(pending).resolves.toBeUndefined()
+      }
+      expect(refreshTokenMock).not.toHaveBeenCalled()
+      let doc = JSON.parse(await readFile(accountsPath, 'utf8'))
+      expect(doc.accounts['uid-a'].stale).toBeUndefined()
+
+      const writing = store.setAksk('BLOCKED-AK', 'BLOCKED-SK')
+      await vi.advanceTimersByTimeAsync(REFRESH_LOCK_WAIT_MS + 200)
+      await expect(writing).rejects.toThrow('账号文档正在被另一个进程修改，请稍后重试')
+      doc = JSON.parse(await readFile(accountsPath, 'utf8'))
+      expect(doc.aksk).toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+      await release?.()
+    }
   })
 })

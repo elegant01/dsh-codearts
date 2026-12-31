@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CodeArtsUsageTracker, codeartsUsagePath, localDateKey, normalizeUsage, RETENTION_DAYS } from '../src/usage.ts'
 
 let dir: string
@@ -479,6 +479,159 @@ describe('failure and latency accounting', () => {
     expect(snapshot.failuresToday).toEqual({ total: 1, byKind: { queue_full: 1 } })
     expect(snapshot.failuresByAccountToday).toEqual({ 'uid-a': 1 })
     expect(snapshot.latencyToday.samples).toBe(1)
+  })
+})
+
+describe('reloadFromDiskMerging', () => {
+  const at = new Date(2026, 8, 30, 9, 30, 0).getTime()
+  const totals = (requests: number): Record<string, number> => ({
+    requests,
+    promptTokens: requests * 10,
+    completionTokens: requests,
+    totalTokens: requests * 11,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+  })
+  const ledger = (requests: number): string => JSON.stringify({
+    version: 1,
+    days: {
+      [localDateKey(at)]: {
+        models: { 'GLM-5.2': totals(requests) },
+        accounts: { 'uid-a': totals(requests) },
+      },
+    },
+  })
+  function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>(done => { resolve = done })
+    return { promise, resolve }
+  }
+
+  it('serializes reload behind a slow initial load', async () => {
+    const firstRead = deferred<string>()
+    const read = vi.fn((_path: string): Promise<string> => Promise.resolve(ledger(5)))
+    read.mockImplementationOnce(() => firstRead.promise)
+    const tracker = new CodeArtsUsageTracker({
+      path: join(dir, '.codearts-usage.json'),
+      now: () => at,
+      readFile: read,
+    })
+
+    const loading = tracker.load()
+    const reloading = tracker.reloadFromDiskMerging()
+    await Promise.resolve()
+    expect(read).toHaveBeenCalledTimes(1) // 初始读没结束时，reload 不能另起旧快照竞争。
+
+    firstRead.resolve(ledger(2))
+    await loading
+    await reloading
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(tracker.snapshot(at).today.requests).toBe(5)
+    await tracker.dispose()
+  })
+
+  it('keeps a slow reload single-flight', async () => {
+    const slowRead = deferred<string>()
+    const read = vi.fn((_path: string): Promise<string> => Promise.resolve(ledger(1)))
+    const tracker = new CodeArtsUsageTracker({
+      path: join(dir, '.codearts-usage.json'),
+      now: () => at,
+      readFile: read,
+    })
+    await tracker.load()
+    read.mockImplementationOnce(() => slowRead.promise)
+
+    const first = tracker.reloadFromDiskMerging()
+    const second = tracker.reloadFromDiskMerging()
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2)) // 一次初始 load + 一次共享 reload。
+
+    slowRead.resolve(ledger(4))
+    await Promise.all([first, second])
+    expect(tracker.snapshot(at).today.requests).toBe(4)
+    await tracker.dispose()
+  })
+
+  it('keeps an unsaved in-memory increment and does not count a reread twice', async () => {
+    const path = join(dir, '.codearts-usage.json')
+    await writeFile(path, ledger(2), 'utf8')
+    const tracker = new CodeArtsUsageTracker({ path, now: () => at, saveDebounceMs: 60_000 })
+    await tracker.load()
+    tracker.noteRequest('uid-a', 'GLM-5.2', at) // 内存 3，磁盘仍是 2。
+
+    await tracker.reloadFromDiskMerging()
+    await tracker.reloadFromDiskMerging()
+    expect(tracker.snapshot(at).today.requests).toBe(3)
+    await tracker.dispose()
+  })
+
+  it('absorbs an external disk update after the initial load', async () => {
+    const path = join(dir, '.codearts-usage.json')
+    await writeFile(path, ledger(1), 'utf8')
+    const tracker = new CodeArtsUsageTracker({ path, now: () => at, saveDebounceMs: 60_000 })
+    await tracker.load()
+    expect(tracker.snapshot(at).today.requests).toBe(1)
+
+    await writeFile(path, ledger(5), 'utf8') // 模拟另一个进程整文件更新账本。
+    await tracker.reloadFromDiskMerging()
+    await tracker.reloadFromDiskMerging()
+    expect(tracker.snapshot(at).today.requests).toBe(5)
+    await tracker.dispose()
+  })
+
+  it('preserves the loaded ledger and local increments when disposed during the initial load', async () => {
+    const slowRead = deferred<string>()
+    const write = vi.fn((_path: string, _value: unknown): Promise<void> => Promise.resolve())
+    const tracker = new CodeArtsUsageTracker({
+      path: join(dir, '.codearts-usage.json'),
+      now: () => at,
+      saveDebounceMs: 60_000,
+      readFile: () => slowRead.promise,
+      writeFile: write,
+    })
+
+    const loading = tracker.load()
+    tracker.noteRequest('uid-a', 'GLM-5.2', at)
+    const disposing = tracker.dispose()
+    slowRead.resolve(ledger(7))
+    await Promise.all([loading, disposing])
+
+    expect(tracker.snapshot(at).today.requests).toBe(8)
+    const document = write.mock.calls[0]?.[1] as {
+      days: Record<string, { models: Record<string, { requests: number }> }>
+    }
+    expect(document.days[localDateKey(at)]?.models['GLM-5.2']?.requests).toBe(8)
+  })
+
+  it('ignores a late reload after dispose and performs no later reads or writes', async () => {
+    const slowRead = deferred<string>()
+    const read = vi.fn((_path: string): Promise<string> => Promise.resolve(ledger(1)))
+    const write = vi.fn((_path: string, _value: unknown): Promise<void> => Promise.resolve())
+    const tracker = new CodeArtsUsageTracker({
+      path: join(dir, '.codearts-usage.json'),
+      now: () => at,
+      saveDebounceMs: 60_000,
+      readFile: read,
+      writeFile: write,
+    })
+    await tracker.load()
+    tracker.noteRequest('uid-a', 'GLM-5.2', at)
+    read.mockImplementationOnce(() => slowRead.promise)
+    const reloading = tracker.reloadFromDiskMerging()
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2))
+
+    const disposing = tracker.dispose()
+    slowRead.resolve(ledger(9))
+    await reloading
+    await disposing
+    expect(tracker.snapshot(at).today.requests).toBe(2) // 停用后的 9 不能盖回内存。
+    expect(write).toHaveBeenCalledTimes(1) // dispose 自己的最后一次落账。
+
+    tracker.noteRequest('uid-a', 'GLM-5.2', at)
+    await Promise.all([tracker.load(), tracker.reloadFromDiskMerging(), tracker.flush()])
+    await tracker.dispose()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(tracker.snapshot(at).today.requests).toBe(2)
   })
 })
 
