@@ -133,6 +133,11 @@ shim 只监听回环地址，并校验 Host、Origin 与本进程随机密钥，
 
 ## 致谢
 
+- [elegant01](https://github.com/elegant01) — 项目维护者。
+- [rachel1028-blip](https://github.com/rachel1028-blip) — 功能改进与问题修复贡献。
+- [yuxian-yuxian](https://github.com/yuxian-yuxian) — 用量账本同步提交作者（PR #36）。
+- [wenyinos](https://github.com/wenyinos) — 用量同步、限流提示、低峰优惠、模型快照、
+  Anthropic Messages、AK/SK 与 SM4-GCM 等方向及参考实现（PR #36–#41）。
 - [dsh-codebuddy-cli](https://github.com/fu827707013/dsh-codebuddy-cli)（MIT）— 本插件的
   DSH 插件结构、loopback shim 与 provider 注册方式均以其为参照。
 

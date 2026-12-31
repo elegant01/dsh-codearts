@@ -177,6 +177,12 @@ See [CHANGELOG.md](https://github.com/elegant01/dsh-codearts/blob/main/CHANGELOG
 
 ## Acknowledgements
 
+- [elegant01](https://github.com/elegant01) — project maintainer.
+- [rachel1028-blip](https://github.com/rachel1028-blip) — feature and fix contributions.
+- [yuxian-yuxian](https://github.com/yuxian-yuxian) — author of the usage-ledger synchronization commit (PR #36).
+- [wenyinos](https://github.com/wenyinos) — proposals and reference implementations for usage
+  synchronization, rate-limit hints, off-peak discounts, model snapshots, Anthropic Messages,
+  AK/SK and SM4-GCM (PR #36–#41).
 - [dsh-codebuddy-cli](https://github.com/fu827707013/dsh-codebuddy-cli) (MIT) — this
   plugin’s DSH plugin structure, loopback shim and provider registration follow it.
 
